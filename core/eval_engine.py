@@ -9,6 +9,10 @@ from .backend_base import BackendRegistry, EvalResult, SampleEvalRecord  # re-ex
 from .types import TaskType
 
 
+class _StopRequested(Exception):
+    pass
+
+
 class EvalWorker(QThread):
     """Generic test-set evaluation worker delegating to any registered BaseModelBackend."""
 
@@ -34,6 +38,16 @@ class EvalWorker(QThread):
         self.iou = iou
         self.device = device
         self.backend_id = backend_id
+        self._stop_requested = False
+
+    def request_stop(self) -> None:
+        """Stop at the next progress report (works for every backend without API changes)."""
+        self._stop_requested = True
+
+    def _progress(self, cur: int, total: int, msg: str) -> None:
+        if self._stop_requested:
+            raise _StopRequested()
+        self.progress_signal.emit(cur, total, msg)
 
     def run(self) -> None:
         try:
@@ -45,8 +59,10 @@ class EvalWorker(QThread):
                 conf=self.conf,
                 iou=self.iou,
                 device=self.device,
-                progress_cb=lambda c, t, m: self.progress_signal.emit(c, t, m),
+                progress_cb=self._progress,
             )
             self.finished_signal.emit(True, res.summary_text, res)
+        except _StopRequested:
+            self.finished_signal.emit(False, "Đã dừng đánh giá theo yêu cầu.", None)
         except Exception as ex:
             self.finished_signal.emit(False, f"Lỗi đánh giá: {ex}", None)

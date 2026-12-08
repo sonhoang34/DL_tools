@@ -4,14 +4,19 @@ import time
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
+import cv2
 import numpy as np
 import torch
 import yaml
 
 from core.backend_base import BaseModelBackend, EvalResult, SampleEvalRecord, TrainCallbacks, TrainConfig
-from core.io_utils import collect_images, ensure_local_yolo_config, get_app_dir, imread_unicode
+from core.io_utils import collect_images, ensure_local_yolo_config, get_app_dir, imread_unicode, resolve_cls_eval_dir
 from core.metrics_utils import compute_prf_from_cm, render_confusion_matrix_image
 from core.types import Annotation, TaskType
+
+INFER_BATCH = 16
+MATCH_IOU = 0.5  # IoU needed for a prediction to count as finding a ground-truth object
+MAX_ERROR_OVERLAYS = 300  # keep RAM bounded: rendered overlays are stored only for this many error images
 
 YOLO_PRETRAINED_CATALOG: Dict[TaskType, List[str]] = {
     TaskType.CLASSIFICATION: ["yolo11n-cls.pt", "yolo11s-cls.pt", "yolo11m-cls.pt", "yolov8n-cls.pt"],
@@ -43,11 +48,17 @@ def resolve_yolo_dataset_source(dataset_path: str, task: TaskType) -> str:
                             max_cid = max(max_cid, int(float(toks[0])))
                         except ValueError:
                             pass
+        known: List[str] = []
+        for names_file in (p / "classes.txt", p / "labels" / "classes.txt"):
+            if names_file.is_file():
+                known = [x.strip() for x in names_file.read_text(encoding="utf-8").splitlines() if x.strip()]
+                break
+        n_cls = max(max_cid + 1, len(known))
         data = {
             "path": str(p),
             "train": "images/train",
             "val": val_rel,
-            "names": {i: f"class_{i}" for i in range(max_cid + 1)},
+            "names": {i: (known[i] if i < len(known) else f"class_{i}") for i in range(n_cls)},
         }
         if (p / "images" / "test").is_dir():
             data["test"] = "images/test"
@@ -55,6 +66,135 @@ def resolve_yolo_dataset_source(dataset_path: str, task: TaskType) -> str:
         y_path.write_text(yaml.safe_dump(data, allow_unicode=True, sort_keys=False), encoding="utf-8")
         return str(y_path)
     raise FileNotFoundError(f"Không tìm thấy data.yaml hợp lệ tại: {dataset_path}")
+
+
+def _resolve_split_dir(yaml_path: Path, ydata: dict, key: str) -> Optional[Path]:
+    """Resolve a data.yaml split entry the way Ultralytics does (relative to the yaml 'path')."""
+    val = ydata.get(key)
+    if not val:
+        return None
+    if isinstance(val, (list, tuple)):
+        val = val[0] if val else None
+        if not val:
+            return None
+    base_raw = ydata.get("path")
+    base = Path(str(base_raw)) if base_raw else yaml_path.parent
+    if not base.is_absolute():
+        base = (yaml_path.parent / base) if (yaml_path.parent / base).exists() else base.resolve()
+    sp = Path(str(val))
+    return sp if sp.is_absolute() else (base / sp)
+
+
+def _label_path_for(img_p: Path) -> Path:
+    parts = list(img_p.parts)
+    for i in range(len(parts) - 1, -1, -1):
+        if parts[i].lower() == "images":
+            return Path(*parts[:i], "labels", *parts[i + 1 :]).with_suffix(".txt")
+    return img_p.with_suffix(".txt")
+
+
+def _read_gt(lbl_p: Path, task: TaskType, w: int, h: int) -> List[Tuple[int, np.ndarray]]:
+    """Ground truth as (class_id, geometry): xyxy box for detect/seg, 4x2 polygon for OBB (pixels)."""
+    out: List[Tuple[int, np.ndarray]] = []
+    if not lbl_p.is_file():
+        return out
+    for line in lbl_p.read_text(encoding="utf-8").splitlines():
+        toks = line.split()
+        if len(toks) < 5:
+            continue
+        try:
+            cid = int(float(toks[0]))
+            vals = np.array([float(v) for v in toks[1:]], dtype=np.float64)
+        except ValueError:
+            continue
+        if task == TaskType.OBB and len(vals) == 8:
+            out.append((cid, vals.reshape(4, 2) * np.array([w, h])))
+        elif len(vals) == 4:
+            cx, cy, bw, bh = vals
+            out.append((cid, np.array([(cx - bw / 2) * w, (cy - bh / 2) * h, (cx + bw / 2) * w, (cy + bh / 2) * h])))
+        elif len(vals) >= 6 and len(vals) % 2 == 0:
+            pts = vals.reshape(-1, 2) * np.array([w, h])
+            if task == TaskType.OBB:
+                out.append((cid, pts))
+            else:
+                out.append((cid, np.array([pts[:, 0].min(), pts[:, 1].min(), pts[:, 0].max(), pts[:, 1].max()])))
+    return out
+
+
+def _iou(a: np.ndarray, b: np.ndarray) -> float:
+    if a.ndim == 1:  # xyxy boxes
+        ix = max(0.0, min(a[2], b[2]) - max(a[0], b[0]))
+        iy = max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
+        inter = ix * iy
+        union = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter
+        return float(inter / union) if union > 0 else 0.0
+    pa = cv2.convexHull(a.astype(np.float32))
+    pb = cv2.convexHull(b.astype(np.float32))
+    inter, _ = cv2.intersectConvexConvex(pa, pb)
+    union = cv2.contourArea(pa) + cv2.contourArea(pb) - inter
+    return float(inter / union) if union > 0 else 0.0
+
+
+def _match_objects(
+    gts: List[Tuple[int, np.ndarray]],
+    preds: List[Tuple[int, np.ndarray, float]],
+) -> Tuple[int, int, int, int]:
+    """Greedy IoU matching by confidence. Returns (true_pos, missed, false_alarm, wrong_class)."""
+    gt_used = [False] * len(gts)
+    pred_unmatched: List[int] = []
+    tp = 0
+    for pi in sorted(range(len(preds)), key=lambda i: -preds[i][2]):
+        pc, pg, _ = preds[pi]
+        best, best_j = MATCH_IOU, -1
+        for j, (gc, gg) in enumerate(gts):
+            if gt_used[j] or gc != pc:
+                continue
+            v = _iou(pg, gg)
+            if v >= best:
+                best, best_j = v, j
+        if best_j >= 0:
+            gt_used[best_j] = True
+            tp += 1
+        else:
+            pred_unmatched.append(pi)
+    # Right place, wrong class: pair leftovers so they are reported once as a class confusion
+    wrong_cls = 0
+    for pi in pred_unmatched[:]:
+        for j, (_, gg) in enumerate(gts):
+            if not gt_used[j] and _iou(preds[pi][1], gg) >= MATCH_IOU:
+                gt_used[j] = True
+                pred_unmatched.remove(pi)
+                wrong_cls += 1
+                break
+    missed = sum(1 for u in gt_used if not u)
+    return tp, missed, len(pred_unmatched), wrong_cls
+
+
+def _result_objects(r, task: TaskType) -> List[Tuple[int, np.ndarray, float]]:
+    if task == TaskType.OBB:
+        if r.obb is None or len(r.obb) == 0:
+            return []
+        return [
+            (int(c), poly.astype(np.float64), float(cf))
+            for poly, c, cf in zip(r.obb.xyxyxyxy.cpu().numpy(), r.obb.cls.cpu().numpy(), r.obb.conf.cpu().numpy())
+        ]
+    if r.boxes is None or len(r.boxes) == 0:
+        return []
+    return [
+        (int(c), box.astype(np.float64), float(cf))
+        for box, c, cf in zip(r.boxes.xyxy.cpu().numpy(), r.boxes.cls.cpu().numpy(), r.boxes.conf.cpu().numpy())
+    ]
+
+
+def _simplify_polygon(poly: np.ndarray, max_points: int = 64) -> np.ndarray:
+    """Shape-preserving polygon simplification (Douglas-Peucker) instead of uniform point dropping."""
+    pts = np.asarray(poly, dtype=np.float32).reshape(-1, 1, 2)
+    eps = 0.002 * cv2.arcLength(pts, True)
+    approx = cv2.approxPolyDP(pts, eps, True)
+    while len(approx) > max_points:
+        eps *= 1.5
+        approx = cv2.approxPolyDP(pts, eps, True)
+    return approx.reshape(-1, 2) if len(approx) >= 3 else pts.reshape(-1, 2)
 
 
 class UltralyticsYOLOBackend(BaseModelBackend):
@@ -258,16 +398,7 @@ class UltralyticsYOLOBackend(BaseModelBackend):
     def _eval_cls(self, model_path: str, test_path: str, device: str, progress_cb) -> EvalResult:
         from ultralytics import YOLO
 
-        root = Path(test_path).resolve()
-        if (root / "test").is_dir():
-            test_dir = root / "test"
-        elif (root / "val").is_dir() and not any(
-            collect_images(sub) for sub in root.iterdir() if sub.is_dir() and sub.name not in ("train", "val", "test")
-        ):
-            test_dir = root / "val"
-        else:
-            test_dir = root
-
+        test_dir = resolve_cls_eval_dir(test_path)
         class_dirs = [d for d in sorted(test_dir.iterdir()) if d.is_dir() and not d.name.startswith(".")]
         if not class_dirs:
             raise ValueError(f"Không tìm thấy thư mục con theo lớp trong tập Test: {test_dir}")
@@ -284,21 +415,23 @@ class UltralyticsYOLOBackend(BaseModelBackend):
 
         samples: List[SampleEvalRecord] = []
         t0 = time.perf_counter()
-        for idx, (img_p, true_name) in enumerate(pairs):
-            img = imread_unicode(img_p)
-            if img is None:
-                continue
-            r = model.predict(img, device=device, verbose=False)[0]
-            pred_idx = int(r.probs.top1)
-            cf = float(r.probs.top1conf)
-            pred_name = str(model_names.get(pred_idx, str(pred_idx)))
-            cm[name_to_idx[true_name], name_to_idx[pred_name]] += 1
-            is_err = true_name != pred_name
-            samples.append(
-                SampleEvalRecord(str(img_p), true_name, pred_name, cf, is_err, "Đoán sai" if is_err else "Chính xác")
-            )
+        for start in range(0, len(pairs), INFER_BATCH):
+            chunk = pairs[start : start + INFER_BATCH]
+            loaded = [(p, t, imread_unicode(p)) for p, t in chunk]
+            loaded = [(p, t, img) for p, t, img in loaded if img is not None]
+            if loaded:
+                results = model.predict([img for _, _, img in loaded], device=device, verbose=False)
+                for (img_p, true_name, _), r in zip(loaded, results):
+                    pred_idx = int(r.probs.top1)
+                    cf = float(r.probs.top1conf)
+                    pred_name = str(model_names.get(pred_idx, str(pred_idx)))
+                    cm[name_to_idx[true_name], name_to_idx[pred_name]] += 1
+                    is_err = true_name != pred_name
+                    samples.append(
+                        SampleEvalRecord(str(img_p), true_name, pred_name, cf, is_err, "Đoán sai" if is_err else "Chính xác")
+                    )
             if progress_cb:
-                progress_cb(idx + 1, len(pairs), f"Đánh giá {img_p.name}")
+                progress_cb(min(len(pairs), start + len(chunk)), len(pairs), f"Đánh giá {chunk[-1][0].name}")
 
         elapsed_ms = (time.perf_counter() - t0) * 1000.0 / max(1, len(samples))
         acc, prec, rec, f1 = compute_prf_from_cm(cm)
@@ -328,7 +461,6 @@ class UltralyticsYOLOBackend(BaseModelBackend):
 
         p = Path(test_path).resolve()
         yaml_path = p if (p.is_file() and p.suffix.lower() in (".yaml", ".yml")) else None
-        ds_root = p.parent if yaml_path else p
         if yaml_path is None:
             for cand in (p / "data.yaml", p / "dataset.yaml"):
                 if cand.is_file():
@@ -337,8 +469,9 @@ class UltralyticsYOLOBackend(BaseModelBackend):
         if yaml_path is None:
             raise FileNotFoundError(f"Cần chọn thư mục dataset có data.yaml (hoặc chọn trực tiếp data.yaml): {p}")
 
-        ydata = yaml.safe_load(yaml_path.read_text(encoding="utf-8"))
-        split_key = "test" if "test" in ydata and (ds_root / str(ydata["test"])).exists() else "val"
+        ydata = yaml.safe_load(yaml_path.read_text(encoding="utf-8")) or {}
+        test_split_dir = _resolve_split_dir(yaml_path, ydata, "test")
+        split_key = "test" if test_split_dir is not None and test_split_dir.exists() else "val"
         if progress_cb:
             progress_cb(1, 3, f"Chạy YOLO val trên tập '{split_key}'...")
 
@@ -374,38 +507,53 @@ class UltralyticsYOLOBackend(BaseModelBackend):
         names_raw = model.names if isinstance(model.names, dict) else {i: n for i, n in enumerate(model.names)}
         class_names = [str(names_raw[k]) for k in sorted(names_raw.keys())]
 
-        test_img_dir = ds_root / str(ydata.get(split_key, "images/val"))
-        if not test_img_dir.is_dir():
-            test_img_dir = Path(str(ydata.get(split_key, "")))
-        test_imgs = collect_images(test_img_dir, recursive=True) if test_img_dir.is_dir() else []
+        test_img_dir = _resolve_split_dir(yaml_path, ydata, split_key)
+        test_imgs = collect_images(test_img_dir, recursive=True) if test_img_dir is not None and test_img_dir.is_dir() else []
 
+        # Per-image error analysis with IoU matching (not just object counts)
         samples: List[SampleEvalRecord] = []
-        for idx, img_p in enumerate(test_imgs[:200]):
-            img = imread_unicode(img_p)
-            if img is None:
-                continue
-            r = model.predict(img, conf=conf, iou=iou, device=device, verbose=False)[0]
-            lbl_p = Path(str(img_p).replace("\\images\\", "\\labels\\").replace("/images/", "/labels/")).with_suffix(".txt")
-            gt_count = len([ln for ln in lbl_p.read_text(encoding="utf-8").splitlines() if ln.strip()]) if lbl_p.is_file() else 0
-
-            if task == TaskType.OBB and r.obb is not None:
-                pred_count = len(r.obb)
-                max_conf = float(r.obb.conf.max().item()) if pred_count > 0 else 0.0
-            elif r.boxes is not None:
-                pred_count = len(r.boxes)
-                max_conf = float(r.boxes.conf.max().item()) if pred_count > 0 else 0.0
-            else:
-                pred_count, max_conf = 0, 0.0
-
-            is_err = pred_count != gt_count
-            note = "Khớp số lượng"
-            if pred_count < gt_count:
-                note = f"Nghi lọt lỗi (GT={gt_count}, Pred={pred_count})"
-            elif pred_count > gt_count:
-                note = f"Nghi báo giả (GT={gt_count}, Pred={pred_count})"
-            samples.append(SampleEvalRecord(str(img_p), f"{gt_count} obj", f"{pred_count} obj", max_conf, is_err, note, r.plot()))
+        overlays_kept = 0
+        total_missed = total_false = total_wrong = 0
+        for start in range(0, len(test_imgs), INFER_BATCH):
+            chunk = test_imgs[start : start + INFER_BATCH]
+            loaded = [(ip, imread_unicode(ip)) for ip in chunk]
+            loaded = [(ip, img) for ip, img in loaded if img is not None]
+            if loaded:
+                results = model.predict([img for _, img in loaded], conf=conf, iou=iou, device=device, verbose=False)
+                for (img_p, img), r in zip(loaded, results):
+                    h, w = img.shape[:2]
+                    gts = _read_gt(_label_path_for(img_p), task, w, h)
+                    preds = _result_objects(r, task)
+                    tp, missed, false_alarm, wrong_cls = _match_objects(gts, preds)
+                    total_missed += missed
+                    total_false += false_alarm
+                    total_wrong += wrong_cls
+                    is_err = bool(missed or false_alarm or wrong_cls)
+                    parts = []
+                    if missed:
+                        parts.append(f"Lọt lỗi {missed}")
+                    if false_alarm:
+                        parts.append(f"Báo giả {false_alarm}")
+                    if wrong_cls:
+                        parts.append(f"Sai lớp {wrong_cls}")
+                    note = " | ".join(parts) if parts else f"Khớp ({tp} obj, IoU≥{MATCH_IOU})"
+                    max_conf = max((c for _, _, c in preds), default=0.0)
+                    overlay = None
+                    if is_err and overlays_kept < MAX_ERROR_OVERLAYS:
+                        overlay = r.plot()
+                        overlays_kept += 1
+                    samples.append(
+                        SampleEvalRecord(str(img_p), f"{len(gts)} obj", f"{len(preds)} obj", max_conf, is_err, note, overlay)
+                    )
             if progress_cb:
-                progress_cb(idx + 1, max(1, len(test_imgs)), f"Phân tích {img_p.name}")
+                progress_cb(min(len(test_imgs), start + len(chunk)), max(1, len(test_imgs)), f"Phân tích {chunk[-1].name}")
+
+        n_err_imgs = sum(1 for smp in samples if smp.is_error)
+        metrics["Số ảnh Test"] = float(len(samples))
+        metrics["Số ảnh có lỗi"] = float(n_err_imgs)
+        metrics["Số vật thể lọt (FN)"] = float(total_missed)
+        metrics["Số báo giả (FP)"] = float(total_false)
+        metrics["Số sai lớp"] = float(total_wrong)
 
         return EvalResult(
             task=task,
@@ -414,7 +562,10 @@ class UltralyticsYOLOBackend(BaseModelBackend):
             cm_image_path=cm_img_path,
             samples=samples,
             speed_ms=speed_ms,
-            summary_text=f"[YOLO] Đánh giá {task.short_name} trên '{split_key}': mAP@50={m50*100:.2f}%, F1={f1*100:.2f}%",
+            summary_text=(
+                f"[YOLO] Đánh giá {task.short_name} trên '{split_key}' ({len(samples)} ảnh): "
+                f"mAP@50={m50*100:.2f}%, F1={f1*100:.2f}%, {n_err_imgs} ảnh có lỗi"
+            ),
         )
 
     def predict_batch(
@@ -446,34 +597,38 @@ class UltralyticsYOLOBackend(BaseModelBackend):
 
         predictions: Dict[str, List[Annotation]] = {}
         total = len(image_paths)
-        for idx, img_p in enumerate(image_paths):
+        for start in range(0, total, INFER_BATCH):
             if is_stop_requested and is_stop_requested():
                 break
-            img = imread_unicode(img_p)
-            if img is None:
-                continue
-            res = model.predict(img, conf=float(conf), iou=float(iou), device=dev, verbose=False)[0]
-            anns: List[Annotation] = []
-            if effective_task == TaskType.CLASSIFICATION and res.probs is not None:
-                cid, cf = int(res.probs.top1), float(res.probs.top1conf)
-                if cf >= conf:
-                    anns.append(Annotation(cid, "image", [], confidence=cf))
-            elif effective_task == TaskType.OBB and res.obb is not None and len(res.obb) > 0:
-                for poly, c, cf in zip(res.obb.xyxyxyxy.cpu().numpy(), res.obb.cls.cpu().numpy(), res.obb.conf.cpu().numpy()):
-                    anns.append(Annotation(int(c), "obb", [(float(pt[0]), float(pt[1])) for pt in poly], confidence=float(cf)))
-            elif effective_task == TaskType.SEGMENTATION and res.masks is not None and res.boxes is not None:
-                for poly, c, cf in zip(res.masks.xy, res.boxes.cls.cpu().numpy(), res.boxes.conf.cpu().numpy()):
-                    if len(poly) < 3:
-                        continue
-                    pts_arr = np.array(poly, dtype=np.float32)
-                    step = max(1, len(pts_arr) // 32)
-                    anns.append(Annotation(int(c), "polygon", [(float(pt[0]), float(pt[1])) for pt in pts_arr[::step]], confidence=float(cf)))
-            elif res.boxes is not None and len(res.boxes) > 0:
-                for box, c, cf in zip(res.boxes.xyxy.cpu().numpy(), res.boxes.cls.cpu().numpy(), res.boxes.conf.cpu().numpy()):
-                    anns.append(Annotation(int(c), "bbox", [(float(box[0]), float(box[1])), (float(box[2]), float(box[3]))], confidence=float(cf)))
-
-            predictions[str(img_p.resolve())] = anns
+            chunk = [Path(ip) for ip in image_paths[start : start + INFER_BATCH]]
+            loaded = [(ip, imread_unicode(ip)) for ip in chunk]
+            loaded = [(ip, img) for ip, img in loaded if img is not None]
+            results = (
+                model.predict([img for _, img in loaded], conf=float(conf), iou=float(iou), device=dev, verbose=False)
+                if loaded
+                else []
+            )
+            for (img_p, _), res in zip(loaded, results):
+                anns: List[Annotation] = []
+                if effective_task == TaskType.CLASSIFICATION and res.probs is not None:
+                    cid, cf = int(res.probs.top1), float(res.probs.top1conf)
+                    if cf >= conf:
+                        anns.append(Annotation(cid, "image", [], confidence=cf))
+                elif effective_task == TaskType.OBB and res.obb is not None and len(res.obb) > 0:
+                    for poly, c, cf in zip(res.obb.xyxyxyxy.cpu().numpy(), res.obb.cls.cpu().numpy(), res.obb.conf.cpu().numpy()):
+                        anns.append(Annotation(int(c), "obb", [(float(pt[0]), float(pt[1])) for pt in poly], confidence=float(cf)))
+                elif effective_task == TaskType.SEGMENTATION and res.masks is not None and res.boxes is not None:
+                    for poly, c, cf in zip(res.masks.xy, res.boxes.cls.cpu().numpy(), res.boxes.conf.cpu().numpy()):
+                        if len(poly) < 3:
+                            continue
+                        simp = _simplify_polygon(poly)
+                        anns.append(Annotation(int(c), "polygon", [(float(pt[0]), float(pt[1])) for pt in simp], confidence=float(cf)))
+                elif res.boxes is not None and len(res.boxes) > 0:
+                    for box, c, cf in zip(res.boxes.xyxy.cpu().numpy(), res.boxes.cls.cpu().numpy(), res.boxes.conf.cpu().numpy()):
+                        anns.append(Annotation(int(c), "bbox", [(float(box[0]), float(box[1])), (float(box[2]), float(box[3]))], confidence=float(cf)))
+                predictions[str(img_p.resolve())] = anns
             if progress_cb:
-                progress_cb(idx + 1, total, f"Auto-label ({idx+1}/{total}): {img_p.name} -> {len(anns)} nhãn")
+                done = min(total, start + len(chunk))
+                progress_cb(done, total, f"Auto-label ({done}/{total}): {chunk[-1].name}")
 
         return predictions, class_names, effective_task

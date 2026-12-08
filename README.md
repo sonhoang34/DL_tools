@@ -23,6 +23,9 @@ Hoặc nhấp đúp vào `run.bat`.
 - **Nạp lại Dataset sẵn có**: tự động nhận diện định dạng **YOLO**, **COCO JSON**, hoặc **Classification Folder**.
 - **Augmentation + Preview trực tiếp**: nhiễu (Gaussian, Salt & Pepper), xoay ảnh, dịch chuyển + padding (đen / trắng / lặp viền), lật ngang/dọc, sáng/tối, tương phản, làm mờ — kèm xem trước ảnh và tọa độ nhãn sau biến đổi.
 - **Xuất Dataset**: chọn vị trí lưu, chọn định dạng (**YOLO / COCO / Classification Folder**), chia tỷ lệ **`Train / Valid / Test`**, chỉ áp dụng Augmentation lên tập `Train` sau khi đã chia để tránh rò rỉ dữ liệu.
+  - **Chia theo nhóm** (thư mục con hoặc tiền tố tên file): mọi frame của cùng một track / video / lô luôn nằm chung một tập, tránh kết quả Test bị ảo do ảnh gần trùng nhau.
+  - Ảnh gốc được sao chép nguyên vẹn (không chuyển sang PNG); chỉ ảnh Augment mới được mã hóa lại.
+- **Lưu dự án an toàn**: `_vtdl_project.json` được ghi nguyên tử, luôn giữ bản trước ở `_vtdl_project.json.bak`; file hỏng sẽ tự khôi phục từ bản sao lưu.
 - **Auto Label nhanh tích hợp**: nạp model `.pt`, gán nhãn ảnh hiện tại hoặc toàn bộ ảnh để sửa ngay trên canvas.
 
 ### 2. Tab Huấn luyện (Train + Valid)

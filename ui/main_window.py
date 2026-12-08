@@ -1,7 +1,20 @@
 from __future__ import annotations
 
+from typing import List
+
 import torch
-from PySide6.QtWidgets import QComboBox, QMainWindow, QSizePolicy, QStatusBar, QTabWidget, QVBoxLayout, QWidget
+from PySide6.QtCore import QThread, QTimer
+from PySide6.QtGui import QCloseEvent
+from PySide6.QtWidgets import (
+    QComboBox,
+    QMainWindow,
+    QMessageBox,
+    QSizePolicy,
+    QStatusBar,
+    QTabWidget,
+    QVBoxLayout,
+    QWidget,
+)
 
 from core.project_store import ProjectStore
 from core.types import TaskType
@@ -55,6 +68,10 @@ class MainWindow(QMainWindow):
         gpu_info = f"GPU: {torch.cuda.get_device_name(0)}" if torch.cuda.is_available() else "CPU Mode (chưa phát hiện CUDA GPU)"
         sb.showMessage(f"Sẵn sàng | {gpu_info}")
         self.setStatusBar(sb)
+        self._closing = False
+        self._shutdown_timer = QTimer(self)
+        self._shutdown_timer.setInterval(200)
+        self._shutdown_timer.timeout.connect(self._poll_shutdown)
 
         # Wire cross-tab automation signals
         self.preprocess_tab.status_message.connect(sb.showMessage)
@@ -90,3 +107,47 @@ class MainWindow(QMainWindow):
     def _on_send_autolabel_to_editor(self, store: ProjectStore, msg: str) -> None:
         self.label_tab.load_external_store(store, msg)
         self.tabs.setCurrentWidget(self.label_tab)
+
+    # --- Safe shutdown: never destroy a QThread that is still running ---
+    def _running_workers(self) -> List[QThread]:
+        candidates = [
+            getattr(self.preprocess_tab, "_worker", None),
+            getattr(self.label_tab, "_autolabel_worker", None),
+            getattr(self.train_tab, "_worker", None),
+            getattr(self.eval_tab, "_worker", None),
+            getattr(self.anomaly_tab, "_worker", None),
+            getattr(self.autolabel_tab, "_worker", None),
+        ]
+        return [w for w in candidates if isinstance(w, QThread) and w.isRunning()]
+
+    def _poll_shutdown(self) -> None:
+        if self._running_workers():
+            return
+        self._shutdown_timer.stop()
+        self.close()
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        running = self._running_workers()
+        if not running:
+            self.label_tab.store.save()
+            event.accept()
+            return
+        if not self._closing:
+            ans = QMessageBox.question(
+                self,
+                "Đang có tác vụ chạy",
+                f"Đang có {len(running)} tác vụ chạy nền (train / đánh giá / auto label...).\n"
+                "Dừng an toàn rồi thoát? (Model tốt nhất đã lưu vẫn được giữ lại.)",
+            )
+            if ans != QMessageBox.StandardButton.Yes:
+                event.ignore()
+                return
+            self._closing = True
+            for w in running:
+                stop = getattr(w, "request_stop", None)
+                if callable(stop):
+                    stop()
+            self.centralWidget().setEnabled(False)
+            self.statusBar().showMessage("Đang dừng các tác vụ nền an toàn, ứng dụng sẽ tự đóng...")
+            self._shutdown_timer.start()
+        event.ignore()

@@ -424,5 +424,166 @@ class TestCorePipeline(unittest.TestCase):
         app.processEvents()
 
 
+class TestRobustness(unittest.TestCase):
+    def test_project_store_atomic_save_backup_and_corrupt_recovery(self) -> None:
+        from core.project_store import BACKUP_SUFFIX, PROJECT_FILENAME
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            img = root / "a.png"
+            imwrite_unicode(img, _make_dummy_image())
+
+            st = ProjectStore()
+            st.load_from_folder(root, [img], default_task=TaskType.DETECTION)
+            st.set_annotations(img, [Annotation(0, "bbox", [(1, 1), (20, 20)])])
+            st.set_annotations(img, [Annotation(1, "bbox", [(2, 2), (30, 30)])])
+            proj = root / PROJECT_FILENAME
+            bak = root / (PROJECT_FILENAME + BACKUP_SUFFIX)
+            self.assertTrue(proj.is_file() and bak.is_file())
+            self.assertFalse((root / (PROJECT_FILENAME + ".tmp")).exists())
+
+            # Corrupt main file -> recovered from .bak, with a warning
+            proj.write_text("{ broken json", encoding="utf-8")
+            st2 = ProjectStore()
+            self.assertTrue(st2.load_from_folder(root, [img]))
+            self.assertIsNotNone(st2.last_load_warning)
+            self.assertEqual(len(st2.get_annotations(img)), 1)
+
+            # Both corrupt -> corrupt file preserved, never silently overwritten
+            proj.write_text("{ broken", encoding="utf-8")
+            bak.write_text("{ broken", encoding="utf-8")
+            st3 = ProjectStore()
+            self.assertFalse(st3.load_from_folder(root, [img]))
+            self.assertIsNotNone(st3.last_load_warning)
+            self.assertEqual(len(list(root.glob("_vtdl_project.corrupt-*.json"))), 1)
+
+    def test_project_store_batch_saves_once_and_autosave_off(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            imgs = [root / f"{i}.png" for i in range(20)]
+            st = ProjectStore()
+            st.load_from_folder(root, imgs)
+            calls = []
+            orig_payload = st._payload
+            st._payload = lambda: (calls.append(1), orig_payload())[1]
+            with st.batch():
+                for p in imgs:
+                    st.set_annotations(p, [Annotation(0, "bbox", [(0, 0), (5, 5)])], record_undo=False)
+            self.assertEqual(len(calls), 1)
+
+            preview = ProjectStore()
+            preview.autosave = False
+            preview.root_dir = root / "sub"
+            (root / "sub").mkdir()
+            preview.set_annotations(imgs[0], [Annotation(0, "image", [])])
+            self.assertFalse((root / "sub" / "_vtdl_project.json").exists())
+            # deepcopy must not try to copy UI callbacks
+            preview.on_save_error = lambda m: None
+            self.assertIsNone(preview.snapshot_copy().on_save_error)
+
+    def test_group_split_keeps_tracks_together(self) -> None:
+        from core.dataset_io import _group_key, _stratified_split
+
+        items = []
+        for t in range(10):
+            for f in range(6):
+                items.append((Path(f"/data/track_{t:03d}/f{f:04d}.jpg"), [Annotation(t % 2, "image", [])]))
+        tr, va, te = _stratified_split(items, 0.6, 0.2, 0.2, seed=1, group_by="parent_dir")
+        self.assertEqual(len(tr) + len(va) + len(te), len(items))
+        owner = {}
+        for name, split in (("train", tr), ("val", va), ("test", te)):
+            for p, _ in split:
+                g = _group_key(p, "parent_dir")
+                self.assertEqual(owner.setdefault(g, name), name, f"group {g} leaked across splits")
+        self.assertTrue(va and te)
+
+        # Per-image mode keeps the historical counts
+        flat = [(Path(f"/x/{i}.jpg"), [Annotation(0, "image", [])]) for i in range(10)]
+        tr, va, te = _stratified_split(flat, 0.6, 0.2, 0.2)
+        self.assertEqual((len(tr), len(va), len(te)), (6, 2, 2))
+
+    def test_export_copies_originals_and_coco_polygon_area(self) -> None:
+        import json
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "src"
+            src.mkdir()
+            imgs = []
+            for i in range(6):
+                p = src / f"img_{i}.jpg"
+                imwrite_unicode(p, _make_dummy_image())
+                imgs.append(p)
+            st = ProjectStore()
+            st.root_dir = src
+            st.image_paths = imgs
+            st.task = TaskType.SEGMENTATION
+            tri = [(0, 0), (100, 0), (0, 100)]  # area 5000, bbox area 10000
+            for p in imgs:
+                st.set_annotations(p, [Annotation(0, "polygon", tri)], record_undo=False)
+            out = root / "coco"
+            export_dataset(st, ExportOptions(out, "coco", 1.0, 0.0, 0.0))
+            files = list((out / "train").glob("*.jpg"))
+            self.assertEqual(len(files), 6)
+            self.assertEqual(files[0].stat().st_size, imgs[0].stat().st_size)  # byte copy, not re-encoded
+            doc = json.loads((out / "train" / "_annotations.coco.json").read_text(encoding="utf-8"))
+            self.assertAlmostEqual(doc["annotations"][0]["area"], 5000.0, places=1)
+
+            # clear_output removes stale exports but refuses to touch source images
+            (out / "train" / "stale.jpg").write_bytes(b"x")
+            export_dataset(st, ExportOptions(out, "coco", 1.0, 0.0, 0.0, clear_output=True))
+            self.assertFalse((out / "train" / "stale.jpg").exists())
+            with self.assertRaises(ValueError):
+                export_dataset(st, ExportOptions(src, "coco", 1.0, 0.0, 0.0, clear_output=True))
+            self.assertEqual(len(collect_images_for_test(src)), 6)
+
+    def test_iou_matching_and_coreset(self) -> None:
+        import torch
+        from core.anomaly_engine import greedy_coreset
+        from core.backends.yolo_backend import _match_objects
+
+        gts = [(0, np.array([0, 0, 10, 10.0])), (1, np.array([20, 20, 30, 30.0]))]
+        # same count as GT but the second box is in the wrong place -> must be an error now
+        preds = [(0, np.array([0, 0, 10, 10.0]), 0.9), (1, np.array([50, 50, 60, 60.0]), 0.8)]
+        self.assertEqual(_match_objects(gts, preds), (1, 1, 1, 0))
+        preds_wrong_cls = [(0, np.array([0, 0, 10, 10.0]), 0.9), (0, np.array([20, 20, 30, 30.0]), 0.8)]
+        self.assertEqual(_match_objects(gts, preds_wrong_cls), (1, 0, 0, 1))
+        obb = [(0, np.array([[0, 0], [10, 0], [10, 10], [0, 10.0]]))]
+        self.assertEqual(_match_objects(obb, [(0, obb[0][1] + 1.0, 0.9)]), (1, 0, 0, 0))
+
+        rng = np.random.default_rng(0)
+        feats = rng.normal(size=(2000, 16)).astype(np.float32) * 0.01
+        feats[1234] = 50.0  # rare outlier patch must be kept by k-center
+        sel = greedy_coreset(feats, 50, torch.device("cpu"), proj_dim=8)
+        self.assertEqual(len(set(sel.tolist())), 50)
+        self.assertIn(1234, sel.tolist())
+
+    def test_eval_worker_stop_and_cls_dir_resolution(self) -> None:
+        from core.eval_engine import EvalWorker
+        from core.io_utils import resolve_cls_eval_dir
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "train" / "A").mkdir(parents=True)
+            (root / "val" / "A").mkdir(parents=True)
+            self.assertEqual(resolve_cls_eval_dir(root), (root / "val").resolve())
+            (root / "test" / "A").mkdir(parents=True)
+            self.assertEqual(resolve_cls_eval_dir(root), (root / "test").resolve())
+
+        w = EvalWorker(TaskType.CLASSIFICATION, "x.tvcls.pt", "nowhere")
+        w.request_stop()
+        out = []
+        w.finished_signal.connect(lambda ok, msg, res: out.append((ok, msg)))
+        from core.eval_engine import _StopRequested
+        with self.assertRaises(_StopRequested):
+            w._progress(1, 2, "x")
+
+
+def collect_images_for_test(folder: Path):
+    from core.io_utils import collect_images
+
+    return collect_images(folder)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

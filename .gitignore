@@ -1,5 +1,25 @@
-__pycache__
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Generated data / training outputs
 datasets/
 image_test/
 runs/
 
+# Model weights (download automatically or copy into models/ for offline use)
+*.pt
+*.pth
+*.npz
+*.onnx
+
+# Local tool config / caches
+.yolo_config/
+
+# Per-folder labeling project files (live next to the images, not in the repo)
+_vtdl_project.json
+_vtdl_project.json.bak
+_vtdl_project.json.tmp
+_vtdl_project.corrupt-*.json

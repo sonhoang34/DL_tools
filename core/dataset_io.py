@@ -4,7 +4,7 @@ import json
 import math
 import shutil
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
@@ -12,7 +12,7 @@ import numpy as np
 import yaml
 
 from .augmentation import AugmentConfig, apply_augmentation
-from .io_utils import IMAGE_EXTENSIONS, collect_images, imread_unicode, imwrite_unicode
+from .io_utils import IMAGE_EXTENSIONS, collect_images, imread_unicode, imwrite_unicode, read_image_size
 from .project_store import ProjectStore
 from .types import Annotation, ClassConfig, DEFAULT_PALETTE, TaskType
 
@@ -27,6 +27,16 @@ class ExportOptions:
     include_unlabeled: bool = False
     seed: int = 42
     augment_config: Optional[AugmentConfig] = None
+    # Split unit: "none" = each image independently, "parent_dir" = all images of one sub-folder
+    # (track / video / production lot) stay in the same split, "name_prefix" = file-name part
+    # before the last "_" is the group. Grouping prevents near-duplicate frames leaking into Test.
+    group_by: str = "none"
+    # Remove previously exported content (images/, labels/, train/, val/, test/, yaml/meta) first
+    clear_output: bool = False
+
+
+GROUP_MODES = ("none", "parent_dir", "name_prefix")
+_EXPORT_OWNED_ENTRIES = ("images", "labels", "train", "val", "test", "data.yaml", "dataset_meta.json")
 
 
 @dataclass
@@ -39,6 +49,8 @@ class ExportSummary:
     test_count: int
     augmented_train_added: int
     yaml_path: Optional[Path] = None
+    num_groups: int = 0
+    warnings: List[str] = field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -204,7 +216,7 @@ def load_existing_dataset(
 
     # --- Case 2: YOLO dataset (data.yaml or labels/ folder) ---
     yaml_files = [p for p in root.glob("*.yaml")] + [p for p in root.glob("*.yml")]
-    has_labels_dir = (root / "labels").is_dir() or any(p.is_dir() and p.name.lower() == "labels" for p in root.rglob("*"))
+    has_labels_dir = (root / "labels").is_dir() or any(p.is_dir() for p in root.rglob("labels"))
     all_imgs = collect_images(root, recursive=True)
 
     # Check if there are matching .txt label files
@@ -251,10 +263,10 @@ def load_existing_dataset(
         max_cid = -1
         parsed_map: Dict[Path, List[Annotation]] = {}
         for im_p, lf in matched_labels:
-            img = imread_unicode(im_p)
-            if img is None:
+            size = read_image_size(im_p)
+            if size is None:
                 continue
-            h, w = img.shape[:2]
+            w, h = size
             anns: List[Annotation] = []
             for line in lf.read_text(encoding="utf-8").splitlines():
                 toks = line.strip().split()
@@ -333,48 +345,146 @@ def load_existing_dataset(
 # Export dataset (YOLO / COCO / Classification Folder) with Train/Val/Test split
 # ---------------------------------------------------------------------------
 
+def _group_key(img_path: Path, group_by: str) -> str:
+    if group_by == "parent_dir":
+        return str(img_path.parent.resolve()).lower()
+    if group_by == "name_prefix":
+        stem = img_path.stem
+        prefix = stem.rsplit("_", 1)[0] if "_" in stem else stem
+        return f"{str(img_path.parent.resolve()).lower()}|{prefix.lower()}"
+    return str(img_path.resolve()).lower()
+
+
 def _stratified_split(
     items: List[Tuple[Path, List[Annotation]]],
     train_ratio: float,
     val_ratio: float,
     test_ratio: float,
     seed: int = 42,
+    group_by: str = "none",
 ) -> Tuple[List[Tuple[Path, List[Annotation]]], List[Tuple[Path, List[Annotation]]], List[Tuple[Path, List[Annotation]]]]:
+    """
+    Stratified (by primary class) split. With group_by != "none", whole groups (e.g. all
+    frames of one track) are assigned to a single split, so near-duplicates cannot leak
+    from Train into Val/Test. With group_by == "none" every image is its own group.
+    """
     rng = np.random.default_rng(seed)
     total_r = max(1e-6, train_ratio + val_ratio + test_ratio)
     tr_r = train_ratio / total_r
     va_r = val_ratio / total_r
 
-    # Group by primary class_id (or -1 for background)
-    groups: Dict[int, List[Tuple[Path, List[Annotation]]]] = defaultdict(list)
+    # 1) Build groups (insertion-ordered for determinism)
+    groups: Dict[str, List[Tuple[Path, List[Annotation]]]] = {}
     for item in items:
-        cid = item[1][0].class_id if item[1] else -1
-        groups[cid].append(item)
+        groups.setdefault(_group_key(item[0], group_by), []).append(item)
+
+    # 2) Stratify groups by their majority primary class_id (or -1 for background)
+    strata: Dict[int, List[List[Tuple[Path, List[Annotation]]]]] = defaultdict(list)
+    for grp in groups.values():
+        counts: Dict[int, int] = defaultdict(int)
+        for _, anns in grp:
+            counts[anns[0].class_id if anns else -1] += 1
+        majority = max(sorted(counts), key=lambda c: counts[c])
+        strata[majority].append(grp)
 
     train_set, val_set, test_set = [], [], []
-    for cid, grp in groups.items():
-        idxs = np.arange(len(grp))
+    for _, grp_list in strata.items():
+        idxs = np.arange(len(grp_list))
         rng.shuffle(idxs)
-        shuffled = [grp[i] for i in idxs]
-        n = len(shuffled)
-        if n == 1:
-            train_set.extend(shuffled)
+        shuffled = [grp_list[i] for i in idxs]
+        n = sum(len(g) for g in shuffled)
+        if len(shuffled) == 1:
+            train_set.extend(shuffled[0])
             continue
         n_train = max(1, int(round(n * tr_r)))
         n_val = int(round(n * va_r)) if va_r > 0 else 0
-        n_test = n - n_train - n_val if test_ratio > 0 else 0
         if test_ratio <= 0:
             n_val = n - n_train
-            n_test = 0
-        # Ensure valid bounds
         if n_train + n_val > n:
             n_val = max(0, n - n_train)
-            n_test = 0
-        train_set.extend(shuffled[:n_train])
-        val_set.extend(shuffled[n_train : n_train + n_val])
-        test_set.extend(shuffled[n_train + n_val :])
+        # 3) Fill Train, then Val, then Test with whole groups (identical to per-image split
+        #    when every group has exactly one image)
+        tr_cnt = va_cnt = 0
+        for grp in shuffled:
+            if tr_cnt < n_train:
+                train_set.extend(grp)
+                tr_cnt += len(grp)
+            elif va_cnt < n_val:
+                val_set.extend(grp)
+                va_cnt += len(grp)
+            else:
+                test_set.extend(grp)
 
     return train_set, val_set, test_set
+
+
+def _split_warnings(
+    classes: List[ClassConfig],
+    splits: Dict[str, List[Tuple[Path, List[Annotation]]]],
+    ratios: Dict[str, float],
+) -> List[str]:
+    """Warn when a class is missing from a split that should contain data (typical with few groups)."""
+    warnings: List[str] = []
+    for split_name, split_items in splits.items():
+        if ratios.get(split_name, 0.0) <= 0:
+            continue
+        present = {a.class_id for _, anns in split_items for a in anns}
+        missing = [c.name for c in classes if c.class_id not in present and any(
+            a.class_id == c.class_id for its in splits.values() for _, anns in its for a in anns
+        )]
+        if missing:
+            warnings.append(f"Tập '{split_name}' không có mẫu của lớp: {', '.join(missing)}")
+    return warnings
+
+
+def _polygon_area(pts: List[Tuple[float, float]]) -> float:
+    if len(pts) < 3:
+        return 0.0
+    xs = np.array([p[0] for p in pts], dtype=np.float64)
+    ys = np.array([p[1] for p in pts], dtype=np.float64)
+    return float(abs(np.dot(xs, np.roll(ys, -1)) - np.dot(ys, np.roll(xs, -1))) / 2.0)
+
+
+def _prepare_output_dir(out_dir: Path, store: ProjectStore, clear: bool) -> None:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    if not clear:
+        return
+    # Never delete the project's own source images
+    for img_p in store.image_paths:
+        try:
+            Path(img_p).resolve().relative_to(out_dir)
+        except ValueError:
+            continue
+        raise ValueError(
+            f"Thư mục xuất '{out_dir}' đang chứa ảnh gốc của dự án — hãy chọn thư mục khác để tránh xóa nhầm dữ liệu nguồn."
+        )
+    for name in _EXPORT_OWNED_ENTRIES:
+        target = out_dir / name
+        if target.is_dir():
+            shutil.rmtree(target)
+        elif target.is_file():
+            target.unlink()
+
+
+def _write_source_image(src: Path, dst: Path) -> bool:
+    """Copy the original file byte-for-byte (fast, no quality loss, no PNG bloat)."""
+    try:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(str(src), str(dst))
+        return True
+    except Exception:
+        img = imread_unicode(src)
+        return img is not None and imwrite_unicode(dst, img)
+
+
+def _export_ext(src: Path) -> str:
+    ext = src.suffix.lower()
+    return ext if ext in IMAGE_EXTENSIONS else ".png"
+
+
+def _aug_ext(src: Path) -> str:
+    # Augmented copies are re-encoded: keep JPEG as JPEG, everything else lossless PNG
+    return ".jpg" if src.suffix.lower() in (".jpg", ".jpeg") else ".png"
 
 
 def _format_yolo_lines(
@@ -454,7 +564,7 @@ def export_dataset(
     to the Train split AFTER splitting to prevent data leakage.
     """
     out_dir = Path(opts.output_dir).resolve()
-    out_dir.mkdir(parents=True, exist_ok=True)
+    _prepare_output_dir(out_dir, store, opts.clear_output)
 
     task = store.task
     classes = list(store.classes)
@@ -472,8 +582,15 @@ def export_dataset(
     if not items:
         raise ValueError("Chưa có ảnh nào được gán nhãn để xuất dataset.")
 
+    group_by = opts.group_by if opts.group_by in GROUP_MODES else "none"
     train_items, val_items, test_items = _stratified_split(
-        items, opts.train_ratio, opts.val_ratio, opts.test_ratio, opts.seed
+        items, opts.train_ratio, opts.val_ratio, opts.test_ratio, opts.seed, group_by
+    )
+    num_groups = len({_group_key(p, group_by) for p, _ in items})
+    split_warnings = _split_warnings(
+        classes,
+        {"train": train_items, "val": val_items, "test": test_items},
+        {"train": opts.train_ratio, "val": opts.val_ratio, "test": opts.test_ratio},
     )
 
     aug_cfg = opts.augment_config
@@ -506,17 +623,18 @@ def export_dataset(
                 cname = cid_to_name.get(anns[0].class_id, "unknown")
                 dst_dir = out_dir / split_name / cname
                 dst_dir.mkdir(parents=True, exist_ok=True)
-                img = imread_unicode(img_p)
-                if img is None:
+                out_name = _safe_filename(img_p.stem, idx, _export_ext(img_p))
+                if not _write_source_image(img_p, dst_dir / out_name):
                     continue
-                out_name = _safe_filename(img_p.stem, idx, ".png")
-                imwrite_unicode(dst_dir / out_name, img)
                 tick(f"Xuất {split_name}/{cname}/{out_name}")
 
                 if split_name == "train" and aug_enabled and aug_cfg is not None:
+                    img = imread_unicode(img_p)
+                    if img is None:
+                        continue
                     for k in range(aug_cfg.copies_per_image):
                         aug_img, _, _ = apply_augmentation(img, anns, aug_cfg, rng)
-                        aug_name = _safe_filename(f"{img_p.stem}_aug{k+1}", idx, ".png")
+                        aug_name = _safe_filename(f"{img_p.stem}_aug{k+1}", idx, _aug_ext(img_p))
                         imwrite_unicode(dst_dir / aug_name, aug_img)
                         aug_added += 1
                         tick(f"Augment train/{cname}/{aug_name}")
@@ -538,6 +656,8 @@ def export_dataset(
             test_count=len(test_items),
             augmented_train_added=aug_added,
             yaml_path=None,
+            num_groups=num_groups,
+            warnings=split_warnings,
         )
 
     # --- Format B: YOLO format (Detection / OBB / Segmentation) ---
@@ -551,21 +671,25 @@ def export_dataset(
             lbl_dir.mkdir(parents=True, exist_ok=True)
 
             for idx, (img_p, anns) in enumerate(split_items):
-                img = imread_unicode(img_p)
-                if img is None:
+                size = read_image_size(img_p)
+                if size is None:
                     continue
-                h, w = img.shape[:2]
-                out_name = _safe_filename(img_p.stem, idx, ".png")
-                imwrite_unicode(img_dir / out_name, img)
+                w, h = size
+                out_name = _safe_filename(img_p.stem, idx, _export_ext(img_p))
+                if not _write_source_image(img_p, img_dir / out_name):
+                    continue
                 lines = _format_yolo_lines(anns, w, h, task, cid_to_idx)
                 (lbl_dir / Path(out_name).with_suffix(".txt")).write_text("\n".join(lines), encoding="utf-8")
                 tick(f"Xuất YOLO {split_name}/{out_name}")
 
                 if split_name == "train" and aug_enabled and aug_cfg is not None:
+                    img = imread_unicode(img_p)
+                    if img is None:
+                        continue
                     for k in range(aug_cfg.copies_per_image):
                         aug_img, aug_anns, _ = apply_augmentation(img, anns, aug_cfg, rng)
                         ah, aw = aug_img.shape[:2]
-                        aug_name = _safe_filename(f"{img_p.stem}_aug{k+1}", idx, ".png")
+                        aug_name = _safe_filename(f"{img_p.stem}_aug{k+1}", idx, _aug_ext(img_p))
                         imwrite_unicode(img_dir / aug_name, aug_img)
                         aug_lines = _format_yolo_lines(aug_anns, aw, ah, task, cid_to_idx)
                         (lbl_dir / Path(aug_name).with_suffix(".txt")).write_text("\n".join(aug_lines), encoding="utf-8")
@@ -594,6 +718,8 @@ def export_dataset(
             test_count=len(test_items),
             augmented_train_added=aug_added,
             yaml_path=yaml_path,
+            num_groups=num_groups,
+            warnings=split_warnings,
         )
 
     # --- Format C: COCO JSON format ---
@@ -610,10 +736,17 @@ def export_dataset(
             img_id_counter = 1
             ann_id_counter = 1
 
-            def add_coco_sample(img_arr: np.ndarray, sample_anns: List[Annotation], fname: str) -> None:
+            def add_coco_sample(img_arr: Optional[np.ndarray], src_path: Optional[Path], sample_anns: List[Annotation], fname: str) -> None:
                 nonlocal img_id_counter, ann_id_counter
-                h, w = img_arr.shape[:2]
-                imwrite_unicode(split_dir / fname, img_arr)
+                if img_arr is not None:
+                    h, w = img_arr.shape[:2]
+                    if not imwrite_unicode(split_dir / fname, img_arr):
+                        return
+                else:
+                    size = read_image_size(src_path) if src_path is not None else None
+                    if size is None or not _write_source_image(src_path, split_dir / fname):
+                        return
+                    w, h = size
                 cur_img_id = img_id_counter
                 img_id_counter += 1
                 coco_images.append({"id": cur_img_id, "file_name": fname, "width": w, "height": h})
@@ -644,7 +777,7 @@ def export_dataset(
                         for x, y in a.points:
                             flat.extend([round(x, 2), round(y, 2)])
                         entry["bbox"] = [round(bx, 2), round(by, 2), round(bw, 2), round(bh, 2)]
-                        entry["area"] = round(bw * bh, 2)
+                        entry["area"] = round(_polygon_area(a.points), 2)
                         entry["segmentation"] = [flat]
                         if a.shape_type == "obb" and len(a.points) == 4:
                             entry["obb_points"] = [[round(x, 2), round(y, 2)] for x, y in a.points]
@@ -654,18 +787,18 @@ def export_dataset(
                     coco_anns.append(entry)
 
             for idx, (img_p, anns) in enumerate(split_items):
-                img = imread_unicode(img_p)
-                if img is None:
-                    continue
-                fname = _safe_filename(img_p.stem, idx, ".png")
-                add_coco_sample(img, anns, fname)
+                fname = _safe_filename(img_p.stem, idx, _export_ext(img_p))
+                add_coco_sample(None, img_p, anns, fname)
                 tick(f"Xuất COCO {split_name}/{fname}")
 
                 if split_name == "train" and aug_enabled and aug_cfg is not None:
+                    img = imread_unicode(img_p)
+                    if img is None:
+                        continue
                     for k in range(aug_cfg.copies_per_image):
                         aug_img, aug_anns, _ = apply_augmentation(img, anns, aug_cfg, rng)
-                        aug_fname = _safe_filename(f"{img_p.stem}_aug{k+1}", idx, ".png")
-                        add_coco_sample(aug_img, aug_anns, aug_fname)
+                        aug_fname = _safe_filename(f"{img_p.stem}_aug{k+1}", idx, _aug_ext(img_p))
+                        add_coco_sample(aug_img, None, aug_anns, aug_fname)
                         aug_added += 1
                         tick(f"Augment COCO train/{aug_fname}")
 
@@ -688,6 +821,8 @@ def export_dataset(
             test_count=len(test_items),
             augmented_train_added=aug_added,
             yaml_path=None,
+            num_groups=num_groups,
+            warnings=split_warnings,
         )
 
     raise ValueError(f"Định dạng xuất không hỗ trợ: {opts.dataset_format}")

@@ -53,6 +53,7 @@ class LabelTab(QWidget):
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self.store = ProjectStore()
+        self.store.on_save_error = self._on_store_save_error
         self.aug_config = AugmentConfig()
         self._current_img_path: Optional[Path] = None
         self._current_img_bgr = None
@@ -278,8 +279,16 @@ class LabelTab(QWidget):
             QShortcut(QKeySequence(str(num)), self, lambda n=num: self._select_class_by_hotkey(n - 1))
 
     # --- External integration ---
+    def _on_store_save_error(self, message: str) -> None:
+        self.status_message.emit(f"LỖI LƯU DỰ ÁN: {message}")
+        if not getattr(self, "_save_error_shown", False):
+            # Show the dialog once per session; later failures only go to the status bar
+            self._save_error_shown = True
+            QMessageBox.warning(self, "Không lưu được dự án", message)
+
     def load_external_store(self, store: ProjectStore, message: str = "") -> None:
         self.store = store
+        self.store.on_save_error = self._on_store_save_error
         idx = self.cmb_task.findData(store.task)
         if idx >= 0:
             self._syncing_ui = True
@@ -338,6 +347,8 @@ class LabelTab(QWidget):
         self.img_list.setCurrentRow(0)
         msg = f"Đã nạp {len(imgs)} ảnh từ {folder}" + (" (đã khôi phục nhãn cũ)." if existed else ".")
         self.status_message.emit(msg)
+        if self.store.last_load_warning:
+            QMessageBox.warning(self, "Cảnh báo file dự án", self.store.last_load_warning)
 
     def _open_image_folder(self) -> None:
         folder = QFileDialog.getExistingDirectory(self, "Chọn thư mục chứa ảnh")
@@ -604,7 +615,8 @@ class LabelTab(QWidget):
         if labeled == 0:
             QMessageBox.warning(self, "Chưa có nhãn", "Vui lòng gán nhãn ít nhất 1 ảnh trước khi xuất Dataset.")
             return
-        dlg = ExportDatasetDialog(self.store.task, total, labeled, self.aug_config, self)
+        num_folders = len({Path(p).parent for p in self.store.image_paths})
+        dlg = ExportDatasetDialog(self.store.task, total, labeled, self.aug_config, self, num_source_folders=num_folders)
         if dlg.exec() == ExportDatasetDialog.DialogCode.Accepted:
             opts = dlg.get_options()
             try:
@@ -614,8 +626,11 @@ class LabelTab(QWidget):
                     f"• Định dạng: {summary.dataset_format.upper()} ({summary.task.short_name})\n"
                     f"• Train: {summary.train_count} (gồm +{summary.augmented_train_added} ảnh Augment)\n"
                     f"• Valid: {summary.val_count} | Test: {summary.test_count}\n"
+                    f"• Số nhóm khi chia: {summary.num_groups}\n"
                     f"• Thư mục: {summary.output_dir}"
                 )
+                if summary.warnings:
+                    msg += "\n\n⚠ Cảnh báo:\n" + "\n".join(f"• {w}" for w in summary.warnings)
                 QMessageBox.information(self, "Xuất Dataset hoàn tất", msg)
                 target = str(summary.yaml_path or summary.output_dir)
                 self.dataset_exported.emit(summary.task, target)
@@ -686,13 +701,14 @@ class LabelTab(QWidget):
             self._syncing_ui = False
         self.canvas.set_task(detected_task)
 
-        idx_to_cid = self.store.ensure_classes(class_names)
-        for img_str, anns in predictions.items():
-            remapped = [
-                Annotation(idx_to_cid.get(a.class_id, a.class_id), a.shape_type, a.points, a.confidence)
-                for a in anns
-            ]
-            self.store.set_annotations(img_str, remapped, record_undo=True)
+        with self.store.batch():
+            idx_to_cid = self.store.ensure_classes(class_names)
+            for img_str, anns in predictions.items():
+                remapped = [
+                    Annotation(idx_to_cid.get(a.class_id, a.class_id), a.shape_type, a.points, a.confidence, dict(a.extra))
+                    for a in anns
+                ]
+                self.store.set_annotations(img_str, remapped, record_undo=True)
 
         self._refresh_class_list()
         self._refresh_image_list()

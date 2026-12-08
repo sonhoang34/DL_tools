@@ -208,6 +208,7 @@ class AutoLabelTab(QWidget):
         task: TaskType = self.cmb_task.currentData()
 
         self.store = ProjectStore()
+        self.store.autosave = False  # preview only: never overwrite a project file already in this folder
         self.store.root_dir = Path(folder).resolve()
         self.store.image_paths = imgs
         self.store.classes = []
@@ -253,13 +254,14 @@ class AutoLabelTab(QWidget):
             return
 
         self.store.task = detected_task
-        idx_to_cid = self.store.ensure_classes(class_names)
-        for img_str, anns in predictions.items():
-            remapped = [
-                Annotation(idx_to_cid.get(a.class_id, a.class_id), a.shape_type, a.points, a.confidence)
-                for a in anns
-            ]
-            self.store.set_annotations(img_str, remapped, record_undo=False)
+        with self.store.batch():
+            idx_to_cid = self.store.ensure_classes(class_names)
+            for img_str, anns in predictions.items():
+                remapped = [
+                    Annotation(idx_to_cid.get(a.class_id, a.class_id), a.shape_type, a.points, a.confidence, dict(a.extra))
+                    for a in anns
+                ]
+                self.store.set_annotations(img_str, remapped, record_undo=False)
 
         self.canvas.set_task(detected_task)
         self.canvas.set_classes(self.store.classes)
@@ -286,24 +288,40 @@ class AutoLabelTab(QWidget):
         self.canvas.set_image_bgr(img, anns, fit=True)
 
     def _send_to_label_tab(self) -> None:
+        proj_file = self.store.project_file_path()
+        if proj_file is not None and proj_file.is_file():
+            ans = QMessageBox.question(
+                self,
+                "Thư mục đã có dự án gán nhãn",
+                f"Thư mục ảnh đã có file dự án '{proj_file.name}' (nhãn cũ).\n"
+                "Nếu chuyển sang Tab Gán nhãn, kết quả Auto Label sẽ THAY THẾ nhãn cũ khi lưu "
+                f"(bản cũ được giữ ở '{proj_file.name}.bak').\n\nTiếp tục?",
+            )
+            if ans != QMessageBox.StandardButton.Yes:
+                return
+        store = self.store.snapshot_copy()
+        store.autosave = True
+        store.save()
         self.send_to_label_tab.emit(
-            self.store.snapshot_copy(),
+            store,
             f"Đã chuyển {len(self.store.image_paths)} ảnh từ Auto Label sang Tab Gán nhãn để duyệt & chỉnh sửa.",
         )
 
     def _export_direct(self) -> None:
         total, labeled, _ = self.store.stats()
-        dlg = ExportDatasetDialog(self.store.task, total, labeled, AugmentConfig(), self)
+        num_folders = len({Path(p).parent for p in self.store.image_paths})
+        dlg = ExportDatasetDialog(self.store.task, total, labeled, AugmentConfig(), self, num_source_folders=num_folders)
         if dlg.exec() == ExportDatasetDialog.DialogCode.Accepted:
             opts = dlg.get_options()
             try:
                 summary: ExportSummary = export_dataset(self.store, opts)
-                QMessageBox.information(
-                    self,
-                    "Lưu Dataset hoàn tất",
+                msg = (
                     f"Đã xuất {summary.dataset_format.upper()} tại:\n{summary.output_dir}\n"
-                    f"Train: {summary.train_count} | Val: {summary.val_count} | Test: {summary.test_count}",
+                    f"Train: {summary.train_count} | Val: {summary.val_count} | Test: {summary.test_count}"
                 )
+                if summary.warnings:
+                    msg += "\n\n⚠ Cảnh báo:\n" + "\n".join(f"• {w}" for w in summary.warnings)
+                QMessageBox.information(self, "Lưu Dataset hoàn tất", msg)
                 self.dataset_exported.emit(summary.task, str(summary.yaml_path or summary.output_dir))
             except Exception as ex:
                 QMessageBox.critical(self, "Lỗi xuất Dataset", str(ex))

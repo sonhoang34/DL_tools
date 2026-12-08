@@ -2,12 +2,16 @@ from __future__ import annotations
 
 import copy
 import json
+import os
+import time
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, Iterator, List, Optional, Tuple
 
 from .types import Annotation, ClassConfig, DEFAULT_PALETTE, TaskType
 
 PROJECT_FILENAME = "_vtdl_project.json"
+BACKUP_SUFFIX = ".bak"
 
 
 class ProjectStore:
@@ -30,6 +34,21 @@ class ProjectStore:
         self._undo_stacks: Dict[str, List[List[Annotation]]] = {}
         self._redo_stacks: Dict[str, List[List[Annotation]]] = {}
         self.max_history: int = 80
+        # Persistence state: save() is suppressed inside batch(); errors are reported, never swallowed
+        self._batch_depth: int = 0
+        self._dirty: bool = False
+        self.last_save_error: Optional[str] = None
+        self.last_load_warning: Optional[str] = None
+        self.on_save_error: Optional[Callable[[str], None]] = None
+        # False = keep everything in memory only (e.g. Auto-Label previews must not overwrite
+        # an existing project file in the source folder until the user sends them to the editor)
+        self.autosave: bool = True
+
+    def __getstate__(self) -> dict:
+        # UI callbacks (bound Qt methods) must not be deep-copied with the store
+        state = self.__dict__.copy()
+        state["on_save_error"] = None
+        return state
 
     # --- Key helpers ---
     def image_key(self, img_path: str | Path) -> str:
@@ -214,45 +233,120 @@ class ProjectStore:
             return None
         return self.root_dir / PROJECT_FILENAME
 
-    def save(self) -> None:
-        p = self.project_file_path()
-        if p is None:
-            return
+    @contextmanager
+    def batch(self) -> Iterator["ProjectStore"]:
+        """Group many edits into a single save (e.g. Auto-Label over thousands of images)."""
+        self._batch_depth += 1
         try:
-            payload = {
-                "version": 2,
-                "task": self.task.value,
-                "classes": [c.to_dict() for c in self.classes],
-                "annotations": {
-                    k: [a.to_dict() for a in v]
-                    for k, v in self.annotations.items()
-                    if v
-                },
-            }
-            p.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            yield self
+        finally:
+            self._batch_depth -= 1
+            if self._batch_depth == 0 and self._dirty:
+                self.save()
+
+    def _payload(self) -> dict:
+        return {
+            "version": 2,
+            "task": self.task.value,
+            "classes": [c.to_dict() for c in self.classes],
+            "annotations": {
+                k: [a.to_dict() for a in v]
+                for k, v in self.annotations.items()
+                if v
+            },
+        }
+
+    def save(self) -> bool:
+        """
+        Atomically persist the project: write a temp file, keep the previous version as
+        .bak, then rename into place. A crash mid-write can never corrupt the project file.
+        Returns False (and reports via on_save_error) if writing failed.
+        """
+        p = self.project_file_path()
+        if p is None or not self.autosave:
+            return True
+        if self._batch_depth > 0:
+            self._dirty = True
+            return True
+        tmp = p.with_name(p.name + ".tmp")
+        try:
+            data = json.dumps(self._payload(), ensure_ascii=False, separators=(",", ":"))
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write(data)
+                f.flush()
+                os.fsync(f.fileno())
+            if p.is_file():
+                os.replace(p, p.with_name(p.name + BACKUP_SUFFIX))
+            os.replace(tmp, p)
+            self._dirty = False
+            self.last_save_error = None
+            return True
+        except Exception as ex:
+            self._dirty = True
+            self.last_save_error = f"Không lưu được file dự án '{p}': {ex}"
+            if self.on_save_error is not None:
+                try:
+                    self.on_save_error(self.last_save_error)
+                except Exception:
+                    pass
+            return False
+
+    def _read_project_file(self, p: Path) -> Optional[dict]:
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else None
         except Exception:
-            pass
+            return None
 
     def load_from_folder(self, folder: str | Path, image_paths: List[Path], default_task: Optional[TaskType] = None) -> bool:
-        """Load project JSON if present inside folder. Returns True if existing project found."""
+        """
+        Load project JSON if present inside folder. Returns True if existing project found.
+        If the main file is corrupt, falls back to the .bak copy; if both are unreadable the
+        corrupt file is preserved under a new name (never silently overwritten) and
+        last_load_warning explains what happened.
+        """
         self.root_dir = Path(folder).resolve()
         self.image_paths = list(image_paths)
         self.clear_history()
+        self.last_load_warning = None
         p = self.project_file_path()
-        if p is not None and p.is_file():
-            try:
-                data = json.loads(p.read_text(encoding="utf-8"))
-                self.task = TaskType(data.get("task", (default_task or self.task).value))
-                loaded_classes = [ClassConfig.from_dict(c) for c in data.get("classes", [])]
+        if p is not None:
+            bak = p.with_name(p.name + BACKUP_SUFFIX)
+            candidates = [c for c in (p, bak) if c.is_file()]
+            for cand in candidates:
+                data = self._read_project_file(cand)
+                if data is None:
+                    continue
+                try:
+                    task = TaskType(data.get("task", (default_task or self.task).value))
+                    loaded_classes = [ClassConfig.from_dict(c) for c in data.get("classes", [])]
+                    annotations = {
+                        k: [Annotation.from_dict(a) for a in v]
+                        for k, v in data.get("annotations", {}).items()
+                    }
+                except Exception:
+                    continue
+                self.task = task
                 if loaded_classes:
                     self.classes = loaded_classes
-                self.annotations = {
-                    k: [Annotation.from_dict(a) for a in v]
-                    for k, v in data.get("annotations", {}).items()
-                }
+                self.annotations = annotations
+                if cand == bak:
+                    self.last_load_warning = (
+                        f"File dự án '{p.name}' bị hỏng hoặc thiếu — đã khôi phục từ bản sao lưu '{bak.name}'."
+                    )
                 return True
-            except Exception:
-                pass
+            if candidates:
+                # Every copy is unreadable: move the corrupt file aside so the next save cannot destroy it
+                stamp = time.strftime("%Y%m%d-%H%M%S")
+                kept = p.with_name(f"{p.stem}.corrupt-{stamp}{p.suffix}")
+                try:
+                    if p.is_file():
+                        os.replace(p, kept)
+                    self.last_load_warning = (
+                        f"File dự án bị hỏng và không có bản sao lưu đọc được. Đã giữ lại bản lỗi tại '{kept.name}'."
+                    )
+                except Exception as ex:
+                    self.last_load_warning = f"File dự án bị hỏng và không thể đổi tên để giữ lại: {ex}"
         if default_task is not None:
             self.task = default_task
         self.annotations = {}

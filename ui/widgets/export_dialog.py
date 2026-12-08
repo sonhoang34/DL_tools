@@ -36,12 +36,14 @@ class ExportDatasetDialog(QDialog):
         labeled_images: int,
         aug_config: AugmentConfig,
         parent=None,
+        num_source_folders: int = 1,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle(f"Xuất Dataset — {task.short_name}")
         self.setMinimumWidth(520)
         self.task = task
         self.aug_config = aug_config
+        self._clear_output = False
 
         layout = QVBoxLayout(self)
 
@@ -97,6 +99,25 @@ class ExportDatasetDialog(QDialog):
         split_row.addWidget(self.spin_test)
         form.addRow("Tỷ lệ chia tập:", split_row)
 
+        # Group-aware split (anti data-leakage for video / track frames)
+        self.cmb_group = QComboBox()
+        self.cmb_group.addItem("Từng ảnh độc lập (ngẫu nhiên)", "none")
+        self.cmb_group.addItem("Theo thư mục con — mỗi track / video / lô = 1 nhóm", "parent_dir")
+        self.cmb_group.addItem("Theo tiền tố tên file (phần trước dấu '_' cuối cùng)", "name_prefix")
+        self.cmb_group.setToolTip(
+            "Ảnh cùng nhóm luôn nằm chung 1 tập (Train/Val/Test).\n"
+            "Dùng khi có nhiều frame gần giống nhau (cùng track/video) để kết quả Test không bị ảo."
+        )
+        form.addRow("Chia theo nhóm:", self.cmb_group)
+        if num_source_folders > 1:
+            hint = QLabel(
+                f"⚠ Ảnh đến từ {num_source_folders} thư mục con. Nếu mỗi thư mục là 1 track/video, "
+                "hãy chọn 'Theo thư mục con' để tránh rò rỉ dữ liệu giữa Train và Test."
+            )
+            hint.setWordWrap(True)
+            hint.setStyleSheet("color: #F59E0B;")
+            form.addRow("", hint)
+
         # Augmentation toggle
         self.chk_aug = QCheckBox(
             f"Áp dụng Augmentation lên tập Train (+{aug_config.copies_per_image} bản sao / ảnh train)"
@@ -131,6 +152,21 @@ class ExportDatasetDialog(QDialog):
         if not self.dir_edit.text().strip():
             QMessageBox.warning(self, "Thiếu thư mục", "Vui lòng chọn vị trí lưu Dataset.")
             return
+        out_dir = Path(self.dir_edit.text().strip())
+        self._clear_output = False
+        if out_dir.is_dir() and any(out_dir.iterdir()):
+            ans = QMessageBox.question(
+                self,
+                "Thư mục đã có dữ liệu",
+                f"Thư mục '{out_dir}' không trống.\n\n"
+                "Yes: Xóa dữ liệu xuất cũ (images/, labels/, train/, val/, test/, data.yaml) rồi xuất mới.\n"
+                "No: Xuất chồng lên (ảnh cũ có thể lẫn vào dataset mới).",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No | QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Yes,
+            )
+            if ans == QMessageBox.StandardButton.Cancel:
+                return
+            self._clear_output = ans == QMessageBox.StandardButton.Yes
         self.accept()
 
     def get_options(self) -> ExportOptions:
@@ -144,4 +180,6 @@ class ExportDatasetDialog(QDialog):
             test_ratio=self.spin_test.value() / 100.0,
             include_unlabeled=self.chk_unlabeled.isChecked(),
             augment_config=aug_copy,
+            group_by=str(self.cmb_group.currentData()),
+            clear_output=self._clear_output,
         )

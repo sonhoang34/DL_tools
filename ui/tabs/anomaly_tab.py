@@ -157,7 +157,9 @@ class AnomalyTab(QWidget):
         self._detector = AnomalyDetector(device_str=str(self.cmb_device.currentData()))
         self._detector.load(model_path)
         self.stats_lbl.setText(
-            f"Số ảnh OK: {int(stats.get('num_ok_images', 0))} | "
+            f"Số ảnh OK: {int(stats.get('num_ok_images', 0))} "
+            f"(bank {int(stats.get('num_bank_images', 0))} / hiệu chỉnh {int(stats.get('num_calib_images', 0))}"
+            f"{'' if stats.get('calib_holdout') else ' — ít ảnh, hiệu chỉnh trên chính tập học'}) | "
             f"Mean={stats.get('ok_mean', 0):.4f} | Threshold={stats.get('threshold', 0):.4f}"
         )
         self.model_trained.emit(TaskType.ANOMALY, model_path, "")

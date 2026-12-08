@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -51,6 +51,30 @@ def imwrite_unicode(path: str | Path, img: np.ndarray, params: Optional[List[int
         return False
 
 
+def read_image_size(path: str | Path) -> Optional[Tuple[int, int]]:
+    """
+    Return (width, height) by reading only the file header (no full decode).
+    EXIF orientation is honored so the size matches what cv2.imread / Ultralytics see.
+    """
+    try:
+        from PIL import Image
+
+        with Image.open(str(path)) as im:
+            w, h = im.size
+            try:
+                orientation = im.getexif().get(274, 1)  # 274 = EXIF Orientation tag
+            except Exception:
+                orientation = 1
+        if orientation in (5, 6, 7, 8):
+            w, h = h, w
+        return int(w), int(h)
+    except Exception:
+        img = imread_unicode(path)
+        if img is None:
+            return None
+        return int(img.shape[1]), int(img.shape[0])
+
+
 def collect_images(folder: str | Path, recursive: bool = False) -> List[Path]:
     root = Path(folder)
     if not root.exists():
@@ -66,6 +90,22 @@ def collect_images(folder: str | Path, recursive: bool = False) -> List[Path]:
                 files.append(p)
     files.sort(key=lambda x: str(x).lower())
     return files
+
+
+def resolve_cls_eval_dir(root: str | Path) -> Path:
+    """
+    Pick the folder holding <class>/ sub-folders for Classification evaluation:
+    <root>/test if present, else <root>/val when <root> is a train/val/test split root,
+    else <root> itself (already a <class>/ folder).
+    """
+    r = Path(root).resolve()
+    if (r / "test").is_dir():
+        return r / "test"
+    if (r / "val").is_dir():
+        non_split = [d for d in r.iterdir() if d.is_dir() and d.name not in ("train", "val", "valid", "test")]
+        if not any(collect_images(d) for d in non_split):
+            return r / "val"
+    return r
 
 
 def bgr_to_qpixmap(img_bgr: np.ndarray):
