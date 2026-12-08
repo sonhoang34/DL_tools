@@ -1,0 +1,8 @@
+{
+  "task": "classification",
+  "format": "cls_folder",
+  "names": [
+    "apple",
+    "orange"
+  ]
+}

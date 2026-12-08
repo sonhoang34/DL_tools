@@ -1,0 +1,9 @@
+{
+  "task": "classification",
+  "format": "cls_folder",
+  "names": [
+    "Xanh",
+    "Đỏ",
+    "Vàng"
+  ]
+}
