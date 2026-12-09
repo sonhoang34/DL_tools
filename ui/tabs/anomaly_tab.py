@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
 
 from core.anomaly_engine import AnomalyDetector, AnomalyTrainWorker
 from core.io_utils import bgr_to_qpixmap, get_app_dir, imread_unicode
+from core.run_dirs import new_run_dir
 from core.train_engine import get_available_devices
 from core.types import TaskType
 
@@ -58,7 +59,8 @@ class AnomalyTab(QWidget):
         form.addRow("Thư mục ảnh OK:", ok_row)
 
         sv_row = QHBoxLayout()
-        self.save_edit = QLineEdit(str(get_app_dir() / "runs" / "anomaly" / "anomaly_model.npz"))
+        self.save_edit = QLineEdit()
+        self.save_edit.setPlaceholderText("Để trống = tự lưu vào runs/anomaly/<thời gian>_<thư mục OK>/anomaly_model.npz")
         btn_sv = QPushButton("Lưu tại...")
         btn_sv.clicked.connect(self._browse_save_path)
         sv_row.addWidget(self.save_edit, 1)
@@ -124,16 +126,13 @@ class AnomalyTab(QWidget):
         if not ok_dir or not Path(ok_dir).is_dir():
             QMessageBox.warning(self, "Thiếu thư mục OK", "Vui lòng chọn thư mục chứa ảnh OK.")
             return
-        chosen_save, _ = QFileDialog.getSaveFileName(
-            self,
-            "Chọn vị trí lưu model Anomaly (.npz)",
-            self.save_edit.text().strip() or str(get_app_dir() / "runs" / "anomaly" / "anomaly_model.npz"),
-            "Anomaly Model (*.npz)",
-        )
-        if not chosen_save:
-            return
-        self.save_edit.setText(chosen_save)
-        save_p = chosen_save
+        custom = self.save_edit.text().strip()
+        legacy_default = str(get_app_dir() / "runs" / "anomaly" / "anomaly_model.npz")
+        if custom and custom != legacy_default:
+            save_p = custom
+        else:
+            self.save_edit.clear()
+            save_p = str(new_run_dir("anomaly", TaskType.ANOMALY, Path(ok_dir).name, create=False) / "anomaly_model.npz")
         self.btn_train.setEnabled(False)
         self.prog.setVisible(True)
         self.prog.setValue(0)

@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
 
 from core.project_store import ProjectStore
 from core.types import TaskType
+from ui.settings import app_settings, restore_tabs, save_tabs
 from ui.tabs.anomaly_tab import AnomalyTab
 from ui.tabs.autolabel_tab import AutoLabelTab
 from ui.tabs.eval_tab import EvalTab
@@ -73,6 +74,23 @@ class MainWindow(QMainWindow):
         self._shutdown_timer.setInterval(200)
         self._shutdown_timer.timeout.connect(self._poll_shutdown)
 
+        # Restore the user's last inputs (paths, parameters, devices) and the selected tab
+        self._settings_tabs = [
+            self.preprocess_tab,
+            self.label_tab,
+            self.train_tab,
+            self.eval_tab,
+            self.anomaly_tab,
+            self.autolabel_tab,
+        ]
+        try:
+            restore_tabs(self._settings_tabs)
+            last_tab = app_settings().value("MainWindow/tab_index")
+            if last_tab is not None and 0 <= int(last_tab) < self.tabs.count():
+                self.tabs.setCurrentIndex(int(last_tab))
+        except Exception:
+            pass
+
         # Wire cross-tab automation signals
         self.preprocess_tab.status_message.connect(sb.showMessage)
         self.label_tab.status_message.connect(sb.showMessage)
@@ -120,6 +138,15 @@ class MainWindow(QMainWindow):
         ]
         return [w for w in candidates if isinstance(w, QThread) and w.isRunning()]
 
+    def _save_settings(self) -> None:
+        try:
+            save_tabs(self._settings_tabs)
+            st = app_settings()
+            st.setValue("MainWindow/tab_index", self.tabs.currentIndex())
+            st.sync()
+        except Exception:
+            pass  # settings are a convenience; never block closing the app
+
     def _poll_shutdown(self) -> None:
         if self._running_workers():
             return
@@ -130,6 +157,7 @@ class MainWindow(QMainWindow):
         running = self._running_workers()
         if not running:
             self.label_tab.store.save()
+            self._save_settings()
             event.accept()
             return
         if not self._closing:

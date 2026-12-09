@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import json
+import logging
 import time
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -59,6 +61,135 @@ class PreprocessConfig:
     # Output save format
     output_ext: str = ".png"  # .png, .jpg, .bmp
     jpg_quality: int = 95
+
+
+# ---------------------------------------------------------------------------
+# Preprocessing provenance: a marker file records how a folder of images was produced, and is
+# carried to the exported dataset and the trained model so inference can repeat the same steps.
+# ---------------------------------------------------------------------------
+
+PREPROCESS_MARKER = "_vtdl_preprocess.json"
+MODEL_SIDECAR_SUFFIX = ".preprocess.json"
+_NON_PIXEL_FIELDS = ("output_ext", "jpg_quality")
+
+
+def preprocess_cfg_to_dict(cfg: PreprocessConfig) -> Dict:
+    return asdict(cfg)
+
+
+def preprocess_cfg_from_dict(d: Dict) -> PreprocessConfig:
+    known = PreprocessConfig.__dataclass_fields__
+    return PreprocessConfig(**{k: v for k, v in d.items() if k in known})
+
+
+def same_pixel_pipeline(a: PreprocessConfig, b: PreprocessConfig) -> bool:
+    da, db = asdict(a), asdict(b)
+    for k in _NON_PIXEL_FIELDS:
+        da.pop(k, None)
+        db.pop(k, None)
+    return da == db
+
+
+def write_preprocess_marker(folder: Path, cfg: PreprocessConfig) -> Path:
+    p = Path(folder) / PREPROCESS_MARKER
+    p.write_text(json.dumps(preprocess_cfg_to_dict(cfg), ensure_ascii=False, indent=2), encoding="utf-8")
+    return p
+
+
+def read_preprocess_file(path: Path) -> Optional[PreprocessConfig]:
+    try:
+        return preprocess_cfg_from_dict(json.loads(Path(path).read_text(encoding="utf-8")))
+    except Exception:
+        return None
+
+
+def find_preprocess_marker(start: Path, max_up: int = 3) -> Optional[Path]:
+    """Look for the marker in `start` (a folder, or a file's folder) and up to `max_up` parents."""
+    cur = Path(start).resolve()
+    if cur.is_file():
+        cur = cur.parent
+    for _ in range(max_up + 1):
+        cand = cur / PREPROCESS_MARKER
+        if cand.is_file():
+            return cand
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    return None
+
+
+def model_sidecar_path(model_path: str | Path) -> Path:
+    p = Path(model_path)
+    return p.with_name(p.name + MODEL_SIDECAR_SUFFIX)
+
+
+def describe_preprocess(cfg: PreprocessConfig) -> List[str]:
+    """Human-readable list of active steps (runs the real pipeline on a tiny image)."""
+    _, _, steps = apply_preprocess(np.full((64, 64, 3), 128, np.uint8), cfg)
+    return steps
+
+
+def preprocess_geometry(h: int, w: int, cfg: PreprocessConfig) -> Tuple[np.ndarray, Tuple[int, int]]:
+    """
+    3x3 matrix mapping raw image coordinates -> processed image coordinates for the geometric
+    part of apply_preprocess (crop, rotate, flip, resize/letterbox), plus the output (w, h).
+    Mirrors apply_preprocess exactly so labels/predictions can be moved between both spaces.
+    """
+    M = np.eye(3, dtype=np.float64)
+    cw, ch = w, h
+
+    def then(A: np.ndarray) -> None:
+        nonlocal M
+        M = A @ M
+
+    if cfg.crop_enabled:
+        y1 = int(round(h * max(0.0, min(45.0, cfg.crop_top_pct)) / 100.0))
+        y2 = h - int(round(h * max(0.0, min(45.0, cfg.crop_bottom_pct)) / 100.0))
+        x1 = int(round(w * max(0.0, min(45.0, cfg.crop_left_pct)) / 100.0))
+        x2 = w - int(round(w * max(0.0, min(45.0, cfg.crop_right_pct)) / 100.0))
+        if y2 > y1 + 4 and x2 > x1 + 4:
+            then(np.array([[1, 0, -x1], [0, 1, -y1], [0, 0, 1]], dtype=np.float64))
+            cw, ch = x2 - x1, y2 - y1
+
+    if cfg.rotate_deg == 90:
+        then(np.array([[0, -1, ch], [1, 0, 0], [0, 0, 1]], dtype=np.float64))
+        cw, ch = ch, cw
+    elif cfg.rotate_deg == 180:
+        then(np.array([[-1, 0, cw], [0, -1, ch], [0, 0, 1]], dtype=np.float64))
+    elif cfg.rotate_deg == 270:
+        then(np.array([[0, 1, 0], [-1, 0, cw], [0, 0, 1]], dtype=np.float64))
+        cw, ch = ch, cw
+
+    if cfg.flip_h:
+        then(np.array([[-1, 0, cw], [0, 1, 0], [0, 0, 1]], dtype=np.float64))
+    if cfg.flip_v:
+        then(np.array([[1, 0, 0], [0, -1, ch], [0, 0, 1]], dtype=np.float64))
+
+    if cfg.resize_enabled and int(cfg.resize_w) > 0 and int(cfg.resize_h) > 0:
+        w_dst, h_dst = int(cfg.resize_w), int(cfg.resize_h)
+        if cfg.resize_mode == "stretch":
+            then(np.diag([w_dst / cw, h_dst / ch, 1.0]))
+            cw, ch = w_dst, h_dst
+        else:
+            scale = min(w_dst / max(1, cw), h_dst / max(1, ch))
+            nw = max(1, int(round(cw * scale)))
+            nh = max(1, int(round(ch * scale)))
+            then(np.diag([nw / cw, nh / ch, 1.0]))
+            if cfg.resize_mode == "keep_aspect_max":
+                cw, ch = nw, nh
+            else:
+                left, top = (w_dst - nw) // 2, (h_dst - nh) // 2
+                then(np.array([[1, 0, left], [0, 1, top], [0, 0, 1]], dtype=np.float64))
+                cw, ch = w_dst, h_dst
+    return M, (cw, ch)
+
+
+def transform_points(points: List[Tuple[float, float]], M: np.ndarray) -> List[Tuple[float, float]]:
+    if not points:
+        return []
+    arr = np.hstack([np.asarray(points, dtype=np.float64), np.ones((len(points), 1))])
+    out = arr @ M.T
+    return [(float(x), float(y)) for x, y in out[:, :2]]
 
 
 def _resize_image(img: np.ndarray, w_dst: int, h_dst: int, mode: str) -> np.ndarray:
@@ -266,6 +397,8 @@ class PreprocessBatchWorker(QThread):
             ext = self.cfg.output_ext.lower()
             params = [cv2.IMWRITE_JPEG_QUALITY, int(self.cfg.jpg_quality)] if ext in (".jpg", ".jpeg") else []
             t_start = time.perf_counter()
+            used_names: set = set()
+            renamed = 0
 
             for idx, p in enumerate(self.image_paths):
                 if self._stop:
@@ -282,13 +415,29 @@ class PreprocessBatchWorker(QThread):
                         dst = self.out_dir / f"{p.stem}{ext}"
                 else:
                     dst = self.out_dir / f"{p.stem}{ext}"
+                # Flattening sub-folders (or a.jpg + a.png) can map two inputs to one file name:
+                # never let a later image silently overwrite an earlier one from this run
+                if str(dst).lower() in used_names:
+                    base = f"{p.stem}__{p.parent.name}" if p.parent.name else p.stem
+                    cand = dst.with_name(f"{base}{ext}")
+                    k = 2
+                    while str(cand).lower() in used_names:
+                        cand = dst.with_name(f"{base}_{k}{ext}")
+                        k += 1
+                    dst = cand
+                    renamed += 1
+                used_names.add(str(dst).lower())
 
                 if imwrite_unicode(dst, processed, params):
                     saved += 1
                 self.progress_signal.emit(idx + 1, total, f"Đang xử lý ({idx+1}/{total}): {p.name}")
 
             elapsed = time.perf_counter() - t_start
+            write_preprocess_marker(self.out_dir, self.cfg)
             msg = f"Đã tiền xử lý & lưu {saved}/{total} ảnh trong {elapsed:.2f}s tại:\n{self.out_dir}"
+            if renamed:
+                msg += f"\n({renamed} ảnh trùng tên được đổi tên thêm hậu tố thư mục để không ghi đè nhau)"
             self.finished_signal.emit(True, msg, str(self.out_dir), saved)
         except Exception as ex:
+            logging.getLogger("vtdl").exception("Preprocess batch failed")
             self.finished_signal.emit(False, f"Lỗi tiền xử lý hàng loạt: {ex}", str(self.out_dir), 0)

@@ -24,6 +24,9 @@ class TrainConfig:
     patience: int = 20
     project_dir: str = ""
     run_name: str = "exp"
+    workers: int = 0  # DataLoader worker processes (0 = load in the training thread)
+    cache: str = ""  # Ultralytics image cache: "" (off), "ram" or "disk"
+    class_balance: bool = False  # oversample rare classes (Classification, TorchVision backend)
 
 
 @dataclass
@@ -35,6 +38,10 @@ class SampleEvalRecord:
     is_error: bool
     note: str = ""
     overlay_bgr: Optional[np.ndarray] = None
+    # Shapes to draw on the preview (pixel coords of image_path). Each item:
+    # {"src": "gt"|"pred", "name": str, "shape": "bbox"|"poly", "points": [[x, y], ...],
+    #  "conf": float|None, "status": "match"|"missed"|"false"|"wrong_cls"}
+    objects: List[dict] = field(default_factory=list)
 
 
 @dataclass
@@ -47,6 +54,7 @@ class EvalResult:
     samples: List[SampleEvalRecord] = field(default_factory=list)
     speed_ms: float = 0.0
     summary_text: str = ""
+    out_dir: str = ""  # runs/eval/<run>/ holding this evaluation's files
 
 
 @dataclass
@@ -98,8 +106,12 @@ class BaseModelBackend(ABC):
         iou: float,
         device: str,
         progress_cb: Optional[Callable[[int, int, str], None]] = None,
+        out_dir: Optional[str] = None,
     ) -> EvalResult:
-        """Run independent test-set evaluation and return EvalResult."""
+        """
+        Run independent test-set evaluation and return EvalResult.
+        out_dir (optional): folder for this run's files (plots, confusion matrix).
+        """
         raise NotImplementedError(f"Backend '{self.display_name}' chưa hỗ trợ evaluate.")
 
     def predict_batch(
@@ -151,16 +163,20 @@ class BackendRegistry:
     @classmethod
     def resolve_for_model(cls, model_path: str, task: TaskType, preferred_backend_id: Optional[str] = None) -> BaseModelBackend:
         t = TaskType.coerce(task)
-        if preferred_backend_id and preferred_backend_id in cls._backends:
-            b = cls._backends[preferred_backend_id]
-            if b.supports(t):
-                return b
         # Auto-match by model filename / extension (most specific extension first)
         candidates = cls.for_task(t)
         candidates.sort(key=lambda b: max((len(e) for e in b.model_extensions), default=0), reverse=True)
-        for b in candidates:
-            if b.can_handle_model_file(model_path, t):
+        file_match = next((b for b in candidates if b.can_handle_model_file(model_path, t)), None)
+        if preferred_backend_id and preferred_backend_id in cls._backends:
+            b = cls._backends[preferred_backend_id]
+            if b.supports(t):
+                # The model file decides when it clearly belongs to another backend
+                # (e.g. a .tvcls.pt picked while the YOLO backend is selected)
+                if file_match is not None and not b.can_handle_model_file(model_path, t):
+                    return file_match
                 return b
+        if file_match is not None:
+            return file_match
         if candidates:
             return candidates[0]
         raise ValueError(f"Không có backend nào hỗ trợ bài toán '{t.short_name}'.")

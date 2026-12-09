@@ -10,13 +10,20 @@ import torch
 import yaml
 
 from core.backend_base import BaseModelBackend, EvalResult, SampleEvalRecord, TrainCallbacks, TrainConfig
-from core.io_utils import collect_images, ensure_local_yolo_config, get_app_dir, imread_unicode, resolve_cls_eval_dir
+from core.io_utils import (
+    collect_images,
+    ensure_local_yolo_config,
+    get_app_dir,
+    imread_unicode,
+    resolve_cls_eval_dir,
+    resolve_cls_root,
+)
 from core.metrics_utils import compute_prf_from_cm, render_confusion_matrix_image
+from core.run_dirs import kind_dir, model_label, new_run_dir, run_folder_name
 from core.types import Annotation, TaskType
 
 INFER_BATCH = 16
 MATCH_IOU = 0.5  # IoU needed for a prediction to count as finding a ground-truth object
-MAX_ERROR_OVERLAYS = 300  # keep RAM bounded: rendered overlays are stored only for this many error images
 
 YOLO_PRETRAINED_CATALOG: Dict[TaskType, List[str]] = {
     TaskType.CLASSIFICATION: ["yolo11n-cls.pt", "yolo11s-cls.pt", "yolo11m-cls.pt", "yolov8n-cls.pt"],
@@ -29,7 +36,7 @@ YOLO_PRETRAINED_CATALOG: Dict[TaskType, List[str]] = {
 def resolve_yolo_dataset_source(dataset_path: str, task: TaskType) -> str:
     p = Path(dataset_path).resolve()
     if task == TaskType.CLASSIFICATION:
-        return str(p.parent if p.is_file() else p)
+        return str(resolve_cls_root(p))
     if p.is_file() and p.suffix.lower() in (".yaml", ".yml"):
         return str(p)
     for cand in (p / "data.yaml", p / "dataset.yaml"):
@@ -93,9 +100,12 @@ def _label_path_for(img_p: Path) -> Path:
     return img_p.with_suffix(".txt")
 
 
-def _read_gt(lbl_p: Path, task: TaskType, w: int, h: int) -> List[Tuple[int, np.ndarray]]:
-    """Ground truth as (class_id, geometry): xyxy box for detect/seg, 4x2 polygon for OBB (pixels)."""
-    out: List[Tuple[int, np.ndarray]] = []
+def _read_gt_full(lbl_p: Path, task: TaskType, w: int, h: int) -> List[Tuple[int, np.ndarray, np.ndarray]]:
+    """
+    Ground truth as (class_id, match_geometry, draw_points) in pixels. Matching uses an xyxy box
+    for detect/seg and the 4x2 polygon for OBB; draw_points keep the real shape (polygon for seg).
+    """
+    out: List[Tuple[int, np.ndarray, np.ndarray]] = []
     if not lbl_p.is_file():
         return out
     for line in lbl_p.read_text(encoding="utf-8").splitlines():
@@ -108,17 +118,24 @@ def _read_gt(lbl_p: Path, task: TaskType, w: int, h: int) -> List[Tuple[int, np.
         except ValueError:
             continue
         if task == TaskType.OBB and len(vals) == 8:
-            out.append((cid, vals.reshape(4, 2) * np.array([w, h])))
+            poly = vals.reshape(4, 2) * np.array([w, h])
+            out.append((cid, poly, poly))
         elif len(vals) == 4:
             cx, cy, bw, bh = vals
-            out.append((cid, np.array([(cx - bw / 2) * w, (cy - bh / 2) * h, (cx + bw / 2) * w, (cy + bh / 2) * h])))
+            box = np.array([(cx - bw / 2) * w, (cy - bh / 2) * h, (cx + bw / 2) * w, (cy + bh / 2) * h])
+            out.append((cid, box, box.reshape(2, 2)))
         elif len(vals) >= 6 and len(vals) % 2 == 0:
             pts = vals.reshape(-1, 2) * np.array([w, h])
             if task == TaskType.OBB:
-                out.append((cid, pts))
+                out.append((cid, pts, pts))
             else:
-                out.append((cid, np.array([pts[:, 0].min(), pts[:, 1].min(), pts[:, 0].max(), pts[:, 1].max()])))
+                out.append((cid, np.array([pts[:, 0].min(), pts[:, 1].min(), pts[:, 0].max(), pts[:, 1].max()]), pts))
     return out
+
+
+def _read_gt(lbl_p: Path, task: TaskType, w: int, h: int) -> List[Tuple[int, np.ndarray]]:
+    """Ground truth as (class_id, geometry): xyxy box for detect/seg, 4x2 polygon for OBB (pixels)."""
+    return [(c, g) for c, g, _ in _read_gt_full(lbl_p, task, w, h)]
 
 
 def _iou(a: np.ndarray, b: np.ndarray) -> float:
@@ -135,39 +152,52 @@ def _iou(a: np.ndarray, b: np.ndarray) -> float:
     return float(inter / union) if union > 0 else 0.0
 
 
-def _match_objects(
+def _match_details(
     gts: List[Tuple[int, np.ndarray]],
     preds: List[Tuple[int, np.ndarray, float]],
-) -> Tuple[int, int, int, int]:
-    """Greedy IoU matching by confidence. Returns (true_pos, missed, false_alarm, wrong_class)."""
-    gt_used = [False] * len(gts)
-    pred_unmatched: List[int] = []
-    tp = 0
+) -> Tuple[List[str], List[str]]:
+    """
+    Greedy IoU matching by confidence. Returns per-object status lists:
+    gt: "match" | "wrong_cls" | "missed";  pred: "match" | "wrong_cls" | "false".
+    """
+    gt_status = ["missed"] * len(gts)
+    pred_status = ["false"] * len(preds)
     for pi in sorted(range(len(preds)), key=lambda i: -preds[i][2]):
         pc, pg, _ = preds[pi]
         best, best_j = MATCH_IOU, -1
         for j, (gc, gg) in enumerate(gts):
-            if gt_used[j] or gc != pc:
+            if gt_status[j] != "missed" or gc != pc:
                 continue
             v = _iou(pg, gg)
             if v >= best:
                 best, best_j = v, j
         if best_j >= 0:
-            gt_used[best_j] = True
-            tp += 1
-        else:
-            pred_unmatched.append(pi)
+            gt_status[best_j] = "match"
+            pred_status[pi] = "match"
     # Right place, wrong class: pair leftovers so they are reported once as a class confusion
-    wrong_cls = 0
-    for pi in pred_unmatched[:]:
+    for pi in range(len(preds)):
+        if pred_status[pi] != "false":
+            continue
         for j, (_, gg) in enumerate(gts):
-            if not gt_used[j] and _iou(preds[pi][1], gg) >= MATCH_IOU:
-                gt_used[j] = True
-                pred_unmatched.remove(pi)
-                wrong_cls += 1
+            if gt_status[j] == "missed" and _iou(preds[pi][1], gg) >= MATCH_IOU:
+                gt_status[j] = "wrong_cls"
+                pred_status[pi] = "wrong_cls"
                 break
-    missed = sum(1 for u in gt_used if not u)
-    return tp, missed, len(pred_unmatched), wrong_cls
+    return gt_status, pred_status
+
+
+def _match_objects(
+    gts: List[Tuple[int, np.ndarray]],
+    preds: List[Tuple[int, np.ndarray, float]],
+) -> Tuple[int, int, int, int]:
+    """Greedy IoU matching by confidence. Returns (true_pos, missed, false_alarm, wrong_class)."""
+    gt_status, pred_status = _match_details(gts, preds)
+    return (
+        pred_status.count("match"),
+        gt_status.count("missed"),
+        pred_status.count("false"),
+        pred_status.count("wrong_cls"),
+    )
 
 
 def _result_objects(r, task: TaskType) -> List[Tuple[int, np.ndarray, float]]:
@@ -184,6 +214,24 @@ def _result_objects(r, task: TaskType) -> List[Tuple[int, np.ndarray, float]]:
         (int(c), box.astype(np.float64), float(cf))
         for box, c, cf in zip(r.boxes.xyxy.cpu().numpy(), r.boxes.cls.cpu().numpy(), r.boxes.conf.cpu().numpy())
     ]
+
+
+def _result_draw_points(r, task: TaskType, preds: List[Tuple[int, np.ndarray, float]]) -> List[np.ndarray]:
+    """Shapes to draw for each prediction: mask polygon for seg, OBB corners, else the box."""
+    if task == TaskType.SEGMENTATION and getattr(r, "masks", None) is not None and len(r.masks.xy) == len(preds):
+        return [_simplify_polygon(poly) if len(poly) >= 3 else pg.reshape(2, 2) for poly, (_, pg, _) in zip(r.masks.xy, preds)]
+    return [pg if pg.ndim == 2 else pg.reshape(2, 2) for _, pg, _ in preds]
+
+
+def _shape_dict(src: str, name: str, pts: np.ndarray, conf: Optional[float], status: str, is_box: bool) -> dict:
+    return {
+        "src": src,
+        "name": name,
+        "shape": "bbox" if is_box else "poly",
+        "points": [[round(float(x), 1), round(float(y), 1)] for x, y in np.asarray(pts).reshape(-1, 2)],
+        "conf": None if conf is None else round(float(conf), 4),
+        "status": status,
+    }
 
 
 def _simplify_polygon(poly: np.ndarray, max_points: int = 64) -> np.ndarray:
@@ -239,7 +287,10 @@ class UltralyticsYOLOBackend(BaseModelBackend):
         from ultralytics import YOLO
 
         data_src = resolve_yolo_dataset_source(cfg.dataset_path, cfg.task)
-        project_dir = cfg.project_dir or str(get_app_dir() / "runs" / cfg.task.value)
+        if cfg.project_dir:
+            project_dir, run_name = cfg.project_dir, cfg.run_name
+        else:
+            project_dir, run_name = str(kind_dir("train")), run_folder_name(cfg.task, cfg.run_name or "exp")
 
         device = cfg.device
         if device != "cpu" and not torch.cuda.is_available():
@@ -254,6 +305,10 @@ class UltralyticsYOLOBackend(BaseModelBackend):
         model = YOLO(cfg.model_path)
         best_score = -1.0
         best_epoch = 0
+        last_train_epoch = {"idx": -1}
+
+        def on_train_epoch_end(trainer) -> None:
+            last_train_epoch["idx"] = int(getattr(trainer, "epoch", 0))
 
         def _extract_float(d: dict, keys: List[str], default: float = 0.0) -> float:
             for k in keys:
@@ -268,6 +323,9 @@ class UltralyticsYOLOBackend(BaseModelBackend):
 
         def on_fit_epoch_end(trainer) -> None:
             nonlocal best_score, best_epoch
+            # Ultralytics' final_eval() re-validates best.pt and fires this callback again with
+            # epoch temporarily +1. It is not a training epoch: log it, never plot it.
+            is_final_eval = int(getattr(trainer, "epoch", 0)) != last_train_epoch["idx"]
             ep = int(getattr(trainer, "epoch", 0)) + 1
             total_ep = int(getattr(trainer, "epochs", cfg.epochs))
 
@@ -312,6 +370,11 @@ class UltralyticsYOLOBackend(BaseModelBackend):
                 task_metrics.update({"Mask mAP@50": mm50, "Mask mAP@50-95": mm95, "Precision": p, "Recall": r, "F1-Score": f1})
                 primary_score = mm50
 
+            if is_final_eval:
+                metrics_txt = " | ".join(f"{k}={v:.4f}" for k, v in task_metrics.items())
+                cb.on_log(f"Đánh giá cuối với best.pt (epoch {best_epoch}): {metrics_txt}")
+                return
+
             is_best = False
             if primary_score >= best_score:
                 best_score = primary_score
@@ -347,6 +410,7 @@ class UltralyticsYOLOBackend(BaseModelBackend):
             if cb.is_stop_requested():
                 trainer.stop = True
 
+        model.add_callback("on_train_epoch_end", on_train_epoch_end)
         model.add_callback("on_fit_epoch_end", on_fit_epoch_end)
         model.add_callback("on_train_batch_end", on_train_batch_end)
 
@@ -360,9 +424,10 @@ class UltralyticsYOLOBackend(BaseModelBackend):
             patience=int(cfg.patience),
             device=device,
             project=project_dir,
-            name=cfg.run_name,
+            name=run_name,
             exist_ok=False,
-            workers=0,
+            workers=max(0, int(cfg.workers)),
+            cache=(cfg.cache if cfg.cache in ("ram", "disk") else False),
             verbose=False,
             plots=True,
         )
@@ -388,14 +453,19 @@ class UltralyticsYOLOBackend(BaseModelBackend):
         iou: float,
         device: str,
         progress_cb: Optional[Callable[[int, int, str], None]] = None,
+        out_dir: Optional[str] = None,
     ) -> EvalResult:
         ensure_local_yolo_config()
         dev = device if (device == "cpu" or torch.cuda.is_available()) else "cpu"
+        od = Path(out_dir) if out_dir else new_run_dir("eval", task, model_label(model_path))
         if task == TaskType.CLASSIFICATION:
-            return self._eval_cls(model_path, test_path, dev, progress_cb)
-        return self._eval_spatial(task, model_path, test_path, conf, iou, dev, progress_cb)
+            res = self._eval_cls(model_path, test_path, dev, progress_cb, od)
+        else:
+            res = self._eval_spatial(task, model_path, test_path, conf, iou, dev, progress_cb, od)
+        res.out_dir = str(od)
+        return res
 
-    def _eval_cls(self, model_path: str, test_path: str, device: str, progress_cb) -> EvalResult:
+    def _eval_cls(self, model_path: str, test_path: str, device: str, progress_cb, out_dir: Path) -> EvalResult:
         from ultralytics import YOLO
 
         test_dir = resolve_cls_eval_dir(test_path)
@@ -435,7 +505,7 @@ class UltralyticsYOLOBackend(BaseModelBackend):
 
         elapsed_ms = (time.perf_counter() - t0) * 1000.0 / max(1, len(samples))
         acc, prec, rec, f1 = compute_prf_from_cm(cm)
-        cm_path = render_confusion_matrix_image(cm, all_names, get_app_dir() / "runs" / "eval" / "cm_yolo_cls.png")
+        cm_path = render_confusion_matrix_image(cm, all_names, out_dir / "confusion_matrix.png")
         metrics = {
             "Top-1 Accuracy": acc,
             "Precision": prec,
@@ -456,7 +526,9 @@ class UltralyticsYOLOBackend(BaseModelBackend):
             summary_text=f"[YOLO] Đánh giá Classification ({len(samples)} ảnh): Top-1 Acc={acc*100:.2f}%, F1={f1*100:.2f}%",
         )
 
-    def _eval_spatial(self, task: TaskType, model_path: str, test_path: str, conf: float, iou: float, device: str, progress_cb) -> EvalResult:
+    def _eval_spatial(
+        self, task: TaskType, model_path: str, test_path: str, conf: float, iou: float, device: str, progress_cb, out_dir: Path
+    ) -> EvalResult:
         from ultralytics import YOLO
 
         p = Path(test_path).resolve()
@@ -482,8 +554,8 @@ class UltralyticsYOLOBackend(BaseModelBackend):
             conf=float(conf),
             iou=float(iou),
             device=device,
-            project=str(get_app_dir() / "runs" / "eval"),
-            name=f"eval_{task.value}",
+            project=str(out_dir.parent),
+            name=out_dir.name,
             exist_ok=True,
             workers=0,
             plots=True,
@@ -502,7 +574,7 @@ class UltralyticsYOLOBackend(BaseModelBackend):
             metrics.update({"mAP@50": m50, "mAP@50-95": m95, "Precision": prec, "Recall": rec, "F1-Score": f1})
         metrics["Tốc độ (ms/ảnh)"] = speed_ms
 
-        save_dir = Path(getattr(val_res, "save_dir", get_app_dir() / "runs" / "eval"))
+        save_dir = Path(getattr(val_res, "save_dir", out_dir))
         cm_img_path = str(save_dir / "confusion_matrix.png") if (save_dir / "confusion_matrix.png").is_file() else None
         names_raw = model.names if isinstance(model.names, dict) else {i: n for i, n in enumerate(model.names)}
         class_names = [str(names_raw[k]) for k in sorted(names_raw.keys())]
@@ -512,7 +584,6 @@ class UltralyticsYOLOBackend(BaseModelBackend):
 
         # Per-image error analysis with IoU matching (not just object counts)
         samples: List[SampleEvalRecord] = []
-        overlays_kept = 0
         total_missed = total_false = total_wrong = 0
         for start in range(0, len(test_imgs), INFER_BATCH):
             chunk = test_imgs[start : start + INFER_BATCH]
@@ -522,9 +593,21 @@ class UltralyticsYOLOBackend(BaseModelBackend):
                 results = model.predict([img for _, img in loaded], conf=conf, iou=iou, device=device, verbose=False)
                 for (img_p, img), r in zip(loaded, results):
                     h, w = img.shape[:2]
-                    gts = _read_gt(_label_path_for(img_p), task, w, h)
+                    gts_full = _read_gt_full(_label_path_for(img_p), task, w, h)
+                    gts = [(c, g) for c, g, _ in gts_full]
                     preds = _result_objects(r, task)
-                    tp, missed, false_alarm, wrong_cls = _match_objects(gts, preds)
+                    gt_status, pred_status = _match_details(gts, preds)
+                    tp = pred_status.count("match")
+                    missed = gt_status.count("missed")
+                    false_alarm = pred_status.count("false")
+                    wrong_cls = pred_status.count("wrong_cls")
+                    objects = [
+                        _shape_dict("gt", class_names[c] if 0 <= c < len(class_names) else str(c), dp, None, st, dp.shape[0] == 2 and task != TaskType.OBB)
+                        for (c, _, dp), st in zip(gts_full, gt_status)
+                    ] + [
+                        _shape_dict("pred", class_names[c] if 0 <= c < len(class_names) else str(c), dp, cf, st, dp.shape[0] == 2 and task != TaskType.OBB)
+                        for (c, _, cf), dp, st in zip(preds, _result_draw_points(r, task, preds), pred_status)
+                    ]
                     total_missed += missed
                     total_false += false_alarm
                     total_wrong += wrong_cls
@@ -538,12 +621,10 @@ class UltralyticsYOLOBackend(BaseModelBackend):
                         parts.append(f"Sai lớp {wrong_cls}")
                     note = " | ".join(parts) if parts else f"Khớp ({tp} obj, IoU≥{MATCH_IOU})"
                     max_conf = max((c for _, _, c in preds), default=0.0)
-                    overlay = None
-                    if is_err and overlays_kept < MAX_ERROR_OVERLAYS:
-                        overlay = r.plot()
-                        overlays_kept += 1
                     samples.append(
-                        SampleEvalRecord(str(img_p), f"{len(gts)} obj", f"{len(preds)} obj", max_conf, is_err, note, overlay)
+                        SampleEvalRecord(
+                            str(img_p), f"{len(gts)} obj", f"{len(preds)} obj", max_conf, is_err, note, None, objects
+                        )
                     )
             if progress_cb:
                 progress_cb(min(len(test_imgs), start + len(chunk)), max(1, len(test_imgs)), f"Phân tích {chunk[-1].name}")

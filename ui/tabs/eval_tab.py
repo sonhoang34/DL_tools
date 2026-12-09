@@ -3,7 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import List, Optional
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QPixmap
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (
     QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
+    QGridLayout,
     QGroupBox,
     QHBoxLayout,
     QHeaderView,
@@ -27,11 +28,13 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from core.eval_engine import EvalResult, EvalWorker, SampleEvalRecord
-from core.io_utils import bgr_to_qpixmap, imread_unicode
+from core.anomaly_engine import AnomalyDetector
+from core.backends.anomaly_backend import anomaly_threshold_suggestions, apply_anomaly_threshold
+from core.eval_engine import EvalResult, EvalWorker, SampleEvalRecord, format_metric, write_eval_csv
 from core.task_registry import TaskRegistry
 from core.train_engine import get_available_devices, list_backends_for_task
 from core.types import TaskType
+from ui.widgets.eval_overlay import render_sample
 
 
 class EvalTab(QWidget):
@@ -43,7 +46,14 @@ class EvalTab(QWidget):
         super().__init__(parent)
         self._worker: Optional[EvalWorker] = None
         self._last_result: Optional[EvalResult] = None
+        self._last_model_path: str = ""
+        self._model_threshold: Optional[float] = None
         self._displayed_samples: List[SampleEvalRecord] = []
+        self._current_sample: Optional[SampleEvalRecord] = None
+        self._thr_timer = QTimer(self)
+        self._thr_timer.setSingleShot(True)
+        self._thr_timer.setInterval(250)
+        self._thr_timer.timeout.connect(self._apply_threshold_now)
         self._build_ui()
         self._refresh_backends()
 
@@ -136,13 +146,48 @@ class EvalTab(QWidget):
         self.metrics_table.setAlternatingRowColors(True)
         self.metrics_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         m_lay.addWidget(self.metrics_table)
+
+        # Anomaly what-if threshold (re-decides OK/NG from stored scores, no re-run needed)
+        self.thr_box = QGroupBox("Ngưỡng quyết định Anomaly (chỉnh để xem ngay lọt lỗi / báo giả)")
+        thr_grid = QGridLayout(self.thr_box)
+        self.spin_thr = QDoubleSpinBox()
+        self.spin_thr.setDecimals(4)
+        self.spin_thr.setRange(0.0, 2.0)
+        self.spin_thr.setSingleStep(0.005)
+        self.spin_thr.valueChanged.connect(lambda _v: self._thr_timer.start())
+        thr_grid.addWidget(QLabel("Ngưỡng:"), 0, 0)
+        thr_grid.addWidget(self.spin_thr, 0, 1)
+        self.btn_thr_zero_escape = QPushButton("0% lọt lỗi")
+        self.btn_thr_zero_escape.setToolTip("Ngưỡng cao nhất mà vẫn bắt được MỌI ảnh NG trong tập Test")
+        self.btn_thr_zero_escape.clicked.connect(lambda: self._set_suggested_threshold("zero_escape"))
+        self.btn_thr_best_f1 = QPushButton("Tối ưu F1")
+        self.btn_thr_best_f1.clicked.connect(lambda: self._set_suggested_threshold("best_f1"))
+        self.btn_thr_reset = QPushButton("Ngưỡng của model")
+        self.btn_thr_reset.clicked.connect(self._reset_threshold)
+        self.btn_thr_save = QPushButton("💾 Lưu vào model")
+        self.btn_thr_save.setToolTip("Ghi ngưỡng đang chọn vào file .npz — Tab Anomaly và các lần đánh giá sau sẽ dùng ngưỡng này")
+        self.btn_thr_save.clicked.connect(self._save_threshold_to_model)
+        thr_grid.addWidget(self.btn_thr_zero_escape, 0, 2)
+        thr_grid.addWidget(self.btn_thr_best_f1, 0, 3)
+        thr_grid.addWidget(self.btn_thr_reset, 1, 2)
+        thr_grid.addWidget(self.btn_thr_save, 1, 3)
+        thr_grid.setColumnStretch(1, 1)
+        self.thr_box.setVisible(False)
         left_lay.addWidget(m_box, 2)
+        left_lay.addWidget(self.thr_box)
 
         s_box = QGroupBox("Chi tiết từng ảnh Test (phát hiện lọt lỗi / báo giả)")
         s_lay = QVBoxLayout(s_box)
         self.chk_only_err = QCheckBox("Chỉ hiển thị các ảnh đoán sai / nghi lỗi")
         self.chk_only_err.toggled.connect(self._refresh_sample_table)
-        s_lay.addWidget(self.chk_only_err)
+        err_row = QHBoxLayout()
+        err_row.addWidget(self.chk_only_err, 1)
+        self.btn_export_csv = QPushButton("💾 Xuất CSV")
+        self.btn_export_csv.setToolTip("Lưu bảng chỉ số và kết quả từng ảnh ra CSV (mở được bằng Excel)")
+        self.btn_export_csv.setEnabled(False)
+        self.btn_export_csv.clicked.connect(self._export_csv)
+        err_row.addWidget(self.btn_export_csv)
+        s_lay.addLayout(err_row)
 
         self.sample_table = QTableWidget(0, 5)
         self.sample_table.setHorizontalHeaderLabels(["Ảnh", "Thực tế", "Dự đoán", "Score", "Ghi chú"])
@@ -163,10 +208,25 @@ class EvalTab(QWidget):
         self.cm_label.setStyleSheet("background: #0B0F14; color: #8B949E;")
         self.preview_tabs.addTab(self.cm_label, "📊 Confusion Matrix")
 
+        preview_w = QWidget()
+        pv_lay = QVBoxLayout(preview_w)
+        pv_lay.setContentsMargins(4, 4, 4, 4)
+        pv_opts = QHBoxLayout()
+        self.chk_show_gt = QCheckBox("Hiện nhãn thực tế (GT)")
+        self.chk_show_gt.setChecked(True)
+        self.chk_show_pred = QCheckBox("Hiện dự đoán")
+        self.chk_show_pred.setChecked(True)
+        for chk in (self.chk_show_gt, self.chk_show_pred):
+            chk.toggled.connect(self._render_current_sample)
+            pv_opts.addWidget(chk)
+        pv_opts.addStretch(1)
+        pv_lay.addLayout(pv_opts)
         self.img_preview_lbl = QLabel("Bấm vào một dòng trong danh sách ảnh Test để xem kết quả")
         self.img_preview_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.img_preview_lbl.setStyleSheet("background: #0B0F14; color: #8B949E;")
-        self.preview_tabs.addTab(self.img_preview_lbl, "🖼 Xem ảnh kiểm thử")
+        self.img_preview_lbl.setMinimumSize(200, 200)
+        pv_lay.addWidget(self.img_preview_lbl, 1)
+        self.preview_tabs.addTab(preview_w, "🖼 Xem ảnh kiểm thử")
 
         splitter.addWidget(self.preview_tabs)
         splitter.setSizes([520, 620])
@@ -217,6 +277,7 @@ class EvalTab(QWidget):
             return
 
         task: TaskType = self.cmb_task.currentData()
+        self._last_model_path = model_p
         self.btn_run.setEnabled(False)
         self.prog.setVisible(True)
         self.prog.setValue(0)
@@ -249,19 +310,31 @@ class EvalTab(QWidget):
             return
 
         self._last_result = result
-        # Fill metrics table
+        self.btn_export_csv.setEnabled(True)
+        is_anomaly = result.task == TaskType.ANOMALY
+        self.thr_box.setVisible(is_anomaly)
+        if is_anomaly:
+            thr = float(result.metrics.get("Ngưỡng (Threshold)", 0.0))
+            self._model_threshold = thr
+            scores = [smp.confidence for smp in result.samples] or [thr]
+            self.spin_thr.blockSignals(True)
+            self.spin_thr.setRange(0.0, max(2.0, max(scores) * 1.5))
+            self.spin_thr.setValue(thr)
+            self.spin_thr.blockSignals(False)
+        self._show_result(result)
+        QMessageBox.information(self, "Đánh giá hoàn tất", msg)
+
+    @staticmethod
+    def _format_metric(key: str, v: float) -> str:
+        return format_metric(key, v)
+
+    def _show_result(self, result: EvalResult) -> None:
         self.metrics_table.setRowCount(0)
         for k, v in result.metrics.items():
             r = self.metrics_table.rowCount()
             self.metrics_table.insertRow(r)
             self.metrics_table.setItem(r, 0, QTableWidgetItem(k))
-            if any(x in k for x in ("Accuracy", "Precision", "Recall", "F1", "mAP", "AUROC", "Tỷ lệ")):
-                val_str = f"{v * 100:.2f}%"
-            elif "Số ảnh" in k:
-                val_str = f"{int(round(v))}"
-            else:
-                val_str = f"{v:.3f}"
-            item = QTableWidgetItem(val_str)
+            item = QTableWidgetItem(self._format_metric(k, v))
             item.setForeground(QColor("#3FB950"))
             self.metrics_table.setItem(r, 1, item)
 
@@ -274,7 +347,70 @@ class EvalTab(QWidget):
             self.cm_label.setText("Không có biểu đồ Confusion Matrix cho lần chạy này.")
 
         self._refresh_sample_table()
-        QMessageBox.information(self, "Đánh giá hoàn tất", msg)
+
+    # --- Anomaly threshold what-if ---
+    def _apply_threshold_now(self) -> None:
+        if self._last_result is None or self._last_result.task != TaskType.ANOMALY:
+            return
+        apply_anomaly_threshold(self._last_result, float(self.spin_thr.value()))
+        self._show_result(self._last_result)
+        self._render_current_sample()
+        if self._last_result.out_dir:
+            try:
+                write_eval_csv(self._last_result, Path(self._last_result.out_dir) / "results.csv",
+                               self._last_model_path, self.test_edit.text().strip())
+            except Exception:
+                pass
+        self.status_message.emit(self._last_result.summary_text)
+
+    def _set_suggested_threshold(self, key: str) -> None:
+        if self._last_result is None:
+            return
+        sug = anomaly_threshold_suggestions(self._last_result)
+        if key not in sug:
+            QMessageBox.information(self, "Chưa đủ dữ liệu", "Tập Test cần có cả ảnh OK và NG để gợi ý ngưỡng.")
+            return
+        self.spin_thr.setValue(sug[key])
+
+    def _reset_threshold(self) -> None:
+        if self._model_threshold is not None:
+            self.spin_thr.setValue(self._model_threshold)
+
+    def _save_threshold_to_model(self) -> None:
+        mp = self._last_model_path
+        if not mp or not Path(mp).is_file() or not mp.lower().endswith(".npz"):
+            QMessageBox.warning(self, "Không có model", "Không tìm thấy file model Anomaly (.npz) của lần đánh giá này.")
+            return
+        thr = float(self.spin_thr.value())
+        ans = QMessageBox.question(
+            self,
+            "Lưu ngưỡng",
+            f"Ghi ngưỡng {thr:.4f} vào model?\n{mp}\n(Ngưỡng cũ: {self._model_threshold:.4f})",
+        )
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            AnomalyDetector.update_threshold_in_file(mp, thr)
+            self._model_threshold = thr
+            self.status_message.emit(f"Đã lưu ngưỡng {thr:.4f} vào {Path(mp).name}")
+        except Exception as ex:
+            QMessageBox.critical(self, "Lỗi lưu ngưỡng", str(ex))
+
+    # --- CSV report ---
+    def _export_csv(self) -> None:
+        res = self._last_result
+        if res is None:
+            return
+        base = Path(res.out_dir) if res.out_dir else Path(self._last_model_path or ".").parent
+        f, _ = QFileDialog.getSaveFileName(self, "Lưu kết quả đánh giá (CSV)", str(base / "results.csv"), "CSV (*.csv)")
+        if not f:
+            return
+        try:
+            metrics_path = write_eval_csv(res, Path(f), self._last_model_path, self.test_edit.text().strip())
+            self.status_message.emit(f"Đã lưu: {Path(f).name} và {metrics_path.name}")
+            QMessageBox.information(self, "Đã xuất CSV", f"Kết quả từng ảnh:\n{f}\n\nBảng chỉ số:\n{metrics_path}")
+        except Exception as ex:
+            QMessageBox.critical(self, "Lỗi xuất CSV", str(ex))
 
     def _refresh_sample_table(self) -> None:
         self.sample_table.setRowCount(0)
@@ -298,14 +434,23 @@ class EvalTab(QWidget):
     def _on_sample_clicked(self, row: int, *_args) -> None:
         if row < 0 or row >= len(self._displayed_samples):
             return
-        rec = self._displayed_samples[row]
-        if rec.overlay_bgr is not None:
-            pm = bgr_to_qpixmap(rec.overlay_bgr)
-        else:
-            img = imread_unicode(rec.image_path)
-            pm = bgr_to_qpixmap(img) if img is not None else QPixmap()
+        self._current_sample = self._displayed_samples[row]
+        self._render_current_sample()
+        self.preview_tabs.setCurrentIndex(1)
+
+    def _render_current_sample(self, *_args) -> None:
+        rec = getattr(self, "_current_sample", None)
+        if rec is None or self._last_result is None:
+            return
+        thr = float(self.spin_thr.value()) if self._last_result.task == TaskType.ANOMALY else None
+        pm = render_sample(
+            rec,
+            self._last_result.task,
+            max(300, self.img_preview_lbl.width() - 8),
+            max(300, self.img_preview_lbl.height() - 8),
+            show_gt=self.chk_show_gt.isChecked(),
+            show_pred=self.chk_show_pred.isChecked(),
+            threshold=thr,
+        )
         if not pm.isNull():
-            self.img_preview_lbl.setPixmap(
-                pm.scaled(600, 520, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
-            )
-            self.preview_tabs.setCurrentIndex(1)
+            self.img_preview_lbl.setPixmap(pm)

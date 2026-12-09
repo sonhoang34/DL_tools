@@ -5,6 +5,7 @@ from typing import Dict, Optional
 
 from PySide6.QtCore import Signal
 from PySide6.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QDoubleSpinBox,
     QFileDialog,
@@ -136,6 +137,32 @@ class TrainTab(QWidget):
         self.run_name_edit = QLineEdit("exp")
         form.addRow("Tên phiên train:", self.run_name_edit)
 
+        # Data loading speed
+        load_row = QHBoxLayout()
+        self.spin_workers = QSpinBox()
+        self.spin_workers.setRange(0, 16)
+        self.spin_workers.setValue(0)
+        self.spin_workers.setPrefix("Workers ")
+        self.spin_workers.setToolTip(
+            "Số tiến trình nạp ảnh song song. 0 = nạp trong luồng train (ổn định nhất).\n"
+            "Có GPU: thử 2–4 để GPU không phải chờ dữ liệu."
+        )
+        self.cmb_cache = QComboBox()
+        self.cmb_cache.addItem("Không cache", "")
+        self.cmb_cache.addItem("Cache RAM (nhanh, tốn RAM)", "ram")
+        self.cmb_cache.addItem("Cache ổ đĩa", "disk")
+        self.cmb_cache.setToolTip("Chỉ áp dụng cho Ultralytics YOLO: giữ ảnh đã giải mã để các epoch sau nhanh hơn.")
+        load_row.addWidget(self.spin_workers)
+        load_row.addWidget(self.cmb_cache, 1)
+        form.addRow("Nạp dữ liệu:", load_row)
+
+        self.chk_class_balance = QCheckBox("Cân bằng lớp khi train (lớp ít ảnh được lấy mẫu nhiều hơn)")
+        self.chk_class_balance.setToolTip(
+            "Dùng khi dữ liệu lệch nhiều (ví dụ OK nhiều hơn NG hàng chục lần).\n"
+            "Áp dụng cho Classification với backend TorchVision."
+        )
+        form.addRow("Mất cân bằng:", self.chk_class_balance)
+
         left_col.addWidget(cfg_box)
 
         # Action buttons
@@ -229,6 +256,8 @@ class TrainTab(QWidget):
     def _refresh_models_for_backend(self) -> None:
         task: TaskType = self.cmb_task.currentData()
         backend_id = self.cmb_backend.currentData()
+        if hasattr(self, "chk_class_balance"):
+            self.chk_class_balance.setEnabled(backend_id == "torchvision_cls")
         self.cmb_model.clear()
         for val, lbl in list_models_for_task(task, backend_id):
             self.cmb_model.addItem(lbl, val)
@@ -274,6 +303,9 @@ class TrainTab(QWidget):
             lr0=float(self.spin_lr.value()),
             patience=int(self.spin_patience.value()),
             run_name=self.run_name_edit.text().strip() or "exp",
+            workers=int(self.spin_workers.value()),
+            cache=str(self.cmb_cache.currentData() or ""),
+            class_balance=self.chk_class_balance.isChecked(),
         )
 
         self.loss_chart.clear()
