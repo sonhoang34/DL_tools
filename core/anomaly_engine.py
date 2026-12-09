@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import math
 from dataclasses import dataclass
 from pathlib import Path
@@ -216,6 +217,16 @@ class AnomalyDetector:
             img_size=np.array([self.img_size], dtype=np.int32),
         )
 
+    @staticmethod
+    def update_threshold_in_file(path: str | Path, threshold: float) -> None:
+        """Persist a new decision threshold into an existing .npz model (memory bank untouched)."""
+        data = dict(np.load(str(path)))
+        data["threshold"] = np.array([float(threshold)], dtype=np.float32)
+        p = Path(path)
+        tmp = p.with_name(p.stem + ".tmp.npz")
+        np.savez_compressed(str(tmp), **data)
+        tmp.replace(p)
+
     def load(self, path: str | Path) -> None:
         data = np.load(str(path))
         self.memory_bank = data["memory_bank"].astype(np.float32)
@@ -267,8 +278,15 @@ class AnomalyTrainWorker(QThread):
             det = AnomalyDetector(device_str=self.device)
             stats = det.fit_ok_folder(self.ok_folder, progress_cb=self._progress)
             det.save(self.save_path)
-            self.finished_signal.emit(True, f"Đã học xong mẫu OK! Lưu model tại: {self.save_path}", stats, self.save_path)
+            msg = f"Đã học xong mẫu OK! Lưu model tại: {self.save_path}"
+            from .preprocess_link import attach_preprocess_to_model
+
+            note = attach_preprocess_to_model(self.ok_folder, self.save_path)
+            if note:
+                msg += f"\n{note}"
+            self.finished_signal.emit(True, msg, stats, self.save_path)
         except _StopRequested:
             self.finished_signal.emit(False, "Đã dừng học mẫu OK theo yêu cầu.", {}, "")
         except Exception as ex:
+            logging.getLogger("vtdl").exception("%s failed", type(self).__name__)
             self.finished_signal.emit(False, f"Lỗi train Anomaly: {ex}", {}, "")

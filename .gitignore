@@ -6,7 +6,7 @@ venv/
 
 # Generated data / training outputs
 datasets/
-image_test/
+images_test/
 runs/
 
 # Model weights (download automatically or copy into models/ for offline use)
@@ -15,8 +15,10 @@ runs/
 *.npz
 *.onnx
 
-# Local tool config / caches
+# Local tool config / caches / logs
 .yolo_config/
+.vtdl_settings.ini
+logs/
 
 # Per-folder labeling project files (live next to the images, not in the repo)
 _vtdl_project.json

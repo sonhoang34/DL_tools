@@ -12,7 +12,7 @@ import numpy as np
 import yaml
 
 from .augmentation import AugmentConfig, apply_augmentation
-from .io_utils import IMAGE_EXTENSIONS, collect_images, imread_unicode, imwrite_unicode, read_image_size
+from .io_utils import IMAGE_EXTENSIONS, collect_images, imread_unicode, imwrite_unicode, read_image_size, resolve_cls_root
 from .project_store import ProjectStore
 from .types import Annotation, ClassConfig, DEFAULT_PALETTE, TaskType
 
@@ -36,7 +36,16 @@ class ExportOptions:
 
 
 GROUP_MODES = ("none", "parent_dir", "name_prefix")
-_EXPORT_OWNED_ENTRIES = ("images", "labels", "train", "val", "test", "data.yaml", "dataset_meta.json")
+_EXPORT_OWNED_ENTRIES = (
+    "images",
+    "labels",
+    "train",
+    "val",
+    "test",
+    "data.yaml",
+    "dataset_meta.json",
+    "_vtdl_preprocess.json",
+)
 
 
 @dataclass
@@ -68,6 +77,14 @@ def _parse_yaml_names(yaml_path: Path) -> List[str]:
     except Exception:
         pass
     return []
+
+
+def _yaml_task_str(yaml_path: Path) -> str:
+    try:
+        data = yaml.safe_load(yaml_path.read_text(encoding="utf-8")) or {}
+        return str(data.get("task", "")).lower()
+    except Exception:
+        return ""
 
 
 def _find_label_file_for_image(img_path: Path, dataset_root: Path) -> Optional[Path]:
@@ -124,7 +141,7 @@ def load_existing_dataset(
       3) Classification folder dataset (train/<class>/*.jpg or <class>/*.jpg)
     Returns (store, summary_message).
     """
-    root = Path(folder).resolve()
+    root = resolve_cls_root(folder) if Path(folder).is_file() else Path(folder).resolve()
     store = ProjectStore()
     store.root_dir = root
 
@@ -216,17 +233,19 @@ def load_existing_dataset(
 
     # --- Case 2: YOLO dataset (data.yaml or labels/ folder) ---
     yaml_files = [p for p in root.glob("*.yaml")] + [p for p in root.glob("*.yml")]
-    has_labels_dir = (root / "labels").is_dir() or any(p.is_dir() for p in root.rglob("labels"))
     all_imgs = collect_images(root, recursive=True)
-
-    # Check if there are matching .txt label files
+    is_cls_yaml = bool(yaml_files) and _yaml_task_str(yaml_files[0]) in ("classify", "classification")
+    has_labels_dir = False
     matched_labels: List[Tuple[Path, Path]] = []
-    for im_p in all_imgs:
-        lf = _find_label_file_for_image(im_p, root)
-        if lf is not None:
-            matched_labels.append((im_p, lf))
+    if not is_cls_yaml:
+        has_labels_dir = (root / "labels").is_dir() or any(p.is_dir() for p in root.rglob("labels"))
+        # Check if there are matching .txt label files
+        for im_p in all_imgs:
+            lf = _find_label_file_for_image(im_p, root)
+            if lf is not None:
+                matched_labels.append((im_p, lf))
 
-    if yaml_files or has_labels_dir or matched_labels:
+    if not is_cls_yaml and (yaml_files or has_labels_dir or matched_labels):
         names: List[str] = []
         yaml_task: Optional[TaskType] = None
         if yaml_files:
@@ -466,6 +485,18 @@ def _prepare_output_dir(out_dir: Path, store: ProjectStore, clear: bool) -> None
             target.unlink()
 
 
+def _copy_preprocess_marker(store: ProjectStore, out_dir: Path) -> None:
+    """Images produced by Tab 1 carry their preprocessing recipe; keep it with the dataset."""
+    from .preprocess_engine import PREPROCESS_MARKER, find_preprocess_marker
+
+    if store.root_dir is None:
+        return
+    marker = find_preprocess_marker(store.root_dir, max_up=1)
+    dst = out_dir / PREPROCESS_MARKER
+    if marker is not None and marker.resolve() != dst.resolve():
+        shutil.copy2(marker, dst)
+
+
 def _write_source_image(src: Path, dst: Path) -> bool:
     """Copy the original file byte-for-byte (fast, no quality loss, no PNG bloat)."""
     try:
@@ -565,6 +596,7 @@ def export_dataset(
     """
     out_dir = Path(opts.output_dir).resolve()
     _prepare_output_dir(out_dir, store, opts.clear_output)
+    _copy_preprocess_marker(store, out_dir)
 
     task = store.task
     classes = list(store.classes)
@@ -639,6 +671,21 @@ def export_dataset(
                         aug_added += 1
                         tick(f"Augment train/{cname}/{aug_name}")
 
+        # data.yaml for convenience: Ultralytics classify trains straight from this folder, and every
+        # tab in the app accepts either the folder or this yaml for Classification
+        cls_yaml: Dict = {
+            "path": str(out_dir),
+            "train": "train",
+            "val": "val" if val_items else "train",
+            "names": {i: c.name for i, c in enumerate(classes)},
+            "nc": len(classes),
+            "task": task.yolo_task_str,
+        }
+        if test_items:
+            cls_yaml["test"] = "test"
+        yaml_path = out_dir / "data.yaml"
+        yaml_path.write_text(yaml.safe_dump(cls_yaml, allow_unicode=True, sort_keys=False), encoding="utf-8")
+
         # Write meta json for convenience
         meta = {
             "task": task.value,
@@ -655,7 +702,7 @@ def export_dataset(
             val_count=len(val_items),
             test_count=len(test_items),
             augmented_train_added=aug_added,
-            yaml_path=None,
+            yaml_path=yaml_path,
             num_groups=num_groups,
             warnings=split_warnings,
         )

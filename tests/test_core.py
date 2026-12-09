@@ -12,6 +12,10 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+# Keep GUI tests away from the user's real saved settings
+os.environ.setdefault("VTDL_SETTINGS_FILE", os.path.join(tempfile.gettempdir(), "vtdl_test_settings.ini"))
+os.environ.setdefault("VTDL_RUNS_DIR", os.path.join(tempfile.gettempdir(), "vtdl_test_runs"))
+os.environ.setdefault("VTDL_LOG_DIR", os.path.join(tempfile.gettempdir(), "vtdl_test_logs"))
 
 import numpy as np
 
@@ -577,6 +581,399 @@ class TestRobustness(unittest.TestCase):
         from core.eval_engine import _StopRequested
         with self.assertRaises(_StopRequested):
             w._progress(1, 2, "x")
+
+
+class TestClassificationYaml(unittest.TestCase):
+    def test_cls_export_writes_yaml_usable_everywhere(self) -> None:
+        import yaml
+
+        import core.backends  # noqa: F401
+        from core.backend_base import BackendRegistry, TrainCallbacks, TrainConfig
+        from core.backends.yolo_backend import resolve_yolo_dataset_source
+        from core.io_utils import resolve_cls_eval_dir
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "src"
+            src.mkdir()
+            imgs = []
+            for i in range(12):
+                p = src / f"img_{i}.png"
+                imwrite_unicode(p, _make_dummy_image(64, 64, (40, 180, 40) if i % 2 else (40, 40, 200)))
+                imgs.append(p)
+            st = ProjectStore()
+            st.root_dir = src
+            st.image_paths = imgs
+            st.task = TaskType.CLASSIFICATION
+            for i, p in enumerate(imgs):
+                st.set_annotations(p, [Annotation(i % 2, "image", [])], record_undo=False)
+            out = root / "cls"
+            summary = export_dataset(st, ExportOptions(out, "cls_folder", 0.5, 0.25, 0.25))
+
+            y = summary.yaml_path
+            self.assertIsNotNone(y)
+            data = yaml.safe_load(y.read_text(encoding="utf-8"))
+            self.assertEqual(data["task"], "classify")
+            self.assertEqual(data["names"], {0: "OK", 1: "NG"})
+
+            # Re-import must stay Classification (not be mistaken for a YOLO labels dataset)
+            re_st, _ = load_existing_dataset(out)
+            self.assertEqual(re_st.task, TaskType.CLASSIFICATION)
+            re_st2, _ = load_existing_dataset(y)
+            self.assertEqual(re_st2.task, TaskType.CLASSIFICATION)
+
+            # Every consumer accepts the yaml as well as the folder
+            self.assertEqual(Path(resolve_yolo_dataset_source(str(y), TaskType.CLASSIFICATION)), out.resolve())
+            self.assertEqual(resolve_cls_eval_dir(y), (out / "test").resolve())
+            tv = BackendRegistry.get("torchvision_cls")
+            best, _ = tv.train(
+                TrainConfig(TaskType.CLASSIFICATION, str(y), "tv:resnet18", "torchvision_cls", "cpu",
+                            epochs=1, imgsz=64, batch=4, project_dir=str(root / "runs")),
+                TrainCallbacks(on_log=lambda _: None, on_epoch=lambda _: None, is_stop_requested=lambda: False),
+            )
+            res = tv.evaluate(TaskType.CLASSIFICATION, best, str(y), 0.25, 0.5, "cpu")
+            self.assertGreater(res.metrics["Số ảnh Test"], 0)
+
+
+class TestRound2(unittest.TestCase):
+    def test_backend_follows_model_file_over_selected_backend(self) -> None:
+        import core.backends  # noqa: F401
+        from core.backend_base import BackendRegistry
+
+        b = BackendRegistry.resolve_for_model("x/best.tvcls.pt", TaskType.CLASSIFICATION, "ultralytics_yolo")
+        self.assertEqual(b.backend_id, "torchvision_cls")
+        # Architecture names (not files) keep the explicitly selected backend
+        b = BackendRegistry.resolve_for_model("tv:resnet18", TaskType.CLASSIFICATION, "torchvision_cls")
+        self.assertEqual(b.backend_id, "torchvision_cls")
+        b = BackendRegistry.resolve_for_model("yolo11n-cls.pt", TaskType.CLASSIFICATION, "ultralytics_yolo")
+        self.assertEqual(b.backend_id, "ultralytics_yolo")
+
+    def test_preprocess_batch_never_overwrites_same_names(self) -> None:
+        from core.preprocess_engine import PREPROCESS_MARKER
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            imgs = []
+            for d in ("track_000", "track_001"):
+                p = root / "src" / d / "f0000.jpg"
+                imwrite_unicode(p, _make_dummy_image())
+                imgs.append(p)
+            p = root / "src" / "track_001" / "f0000.png"
+            imwrite_unicode(p, _make_dummy_image())
+            imgs.append(p)
+            out = root / "out"
+            w = PreprocessBatchWorker(imgs, root / "src", out, PreprocessConfig(output_ext=".png"), preserve_subdirs=False)
+            res = []
+            w.finished_signal.connect(lambda ok, msg, d, n: res.append((ok, n)))
+            w.run()
+            self.assertEqual(res[0], (True, 3))
+            self.assertEqual(len(list(out.glob("*.png"))), 3)
+            self.assertTrue((out / PREPROCESS_MARKER).is_file())
+
+    def test_preprocess_geometry_matches_pixels(self) -> None:
+        from core.preprocess_engine import preprocess_geometry, transform_points
+
+        img = np.zeros((300, 400, 3), np.uint8)
+        img[100:110, 250:260] = (0, 0, 255)  # red square centred at (255, 105); padding is never red
+        for cfg in (
+            PreprocessConfig(crop_enabled=True, crop_left_pct=10, crop_top_pct=5, rotate_deg=90, resize_w=320, resize_h=320),
+            PreprocessConfig(rotate_deg=270, flip_h=True, resize_mode="stretch", resize_w=200, resize_h=500),
+            PreprocessConfig(rotate_deg=180, flip_v=True, resize_mode="keep_aspect_max", resize_w=256, resize_h=256),
+            PreprocessConfig(resize_mode="letterbox_white", resize_w=640, resize_h=640),
+        ):
+            out, _, _ = apply_preprocess(img, cfg)
+            M, (ow, oh) = preprocess_geometry(300, 400, cfg)
+            self.assertEqual((ow, oh), (out.shape[1], out.shape[0]))
+            (x, y), = transform_points([(255.0, 105.0)], M)
+            ys, xs = np.where((out[:, :, 2] > 150) & (out[:, :, 0] < 100))
+            self.assertLess(abs(xs.mean() - x), 2.5, cfg)
+            self.assertLess(abs(ys.mean() - y), 2.5, cfg)
+            # inverse brings it back
+            (rx, ry), = transform_points([(x, y)], np.linalg.inv(M))
+            self.assertAlmostEqual(rx, 255.0, places=3)
+            self.assertAlmostEqual(ry, 105.0, places=3)
+
+    def test_preprocess_travels_dataset_to_model_to_inference(self) -> None:
+        from core.preprocess_engine import PREPROCESS_MARKER, model_sidecar_path, write_preprocess_marker
+        from core.preprocess_link import (
+            attach_preprocess_to_model,
+            map_annotations_to_raw,
+            prepare_autolabel_input,
+            prepare_eval_input,
+        )
+
+        cfg = PreprocessConfig(crop_enabled=True, crop_left_pct=20, resize_w=128, resize_h=128, grayscale=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Preprocessed labeled folder -> export carries the marker
+            pre = root / "pre"
+            imgs = []
+            for i in range(6):
+                p = pre / f"{i}.png"
+                imwrite_unicode(p, _make_dummy_image(128, 128))
+                imgs.append(p)
+            write_preprocess_marker(pre, cfg)
+            st = ProjectStore()
+            st.autosave = False
+            st.root_dir = pre
+            st.image_paths = imgs
+            st.task = TaskType.CLASSIFICATION
+            for i, p in enumerate(imgs):
+                st.set_annotations(p, [Annotation(i % 2, "image", [])], record_undo=False)
+            ds = root / "ds"
+            summary = export_dataset(st, ExportOptions(ds, "cls_folder", 0.5, 0.25, 0.25))
+            self.assertTrue((ds / PREPROCESS_MARKER).is_file())
+
+            # Training attaches it to the model
+            model = root / "best.tvcls.pt"
+            model.write_bytes(b"x")
+            self.assertIsNotNone(attach_preprocess_to_model(str(summary.yaml_path), str(model)))
+            self.assertTrue(model_sidecar_path(model).is_file())
+
+            # Preprocessed test set -> untouched; raw test set -> processed temp copy
+            same, prep, note = prepare_eval_input(TaskType.CLASSIFICATION, str(model), str(ds))
+            self.assertEqual(same, str(ds))
+            self.assertIsNone(prep)
+            raw = root / "raw_test"
+            for c in ("OK", "NG"):
+                imwrite_unicode(raw / c / "a.jpg", _make_dummy_image(400, 300))
+            new_path, prep, note = prepare_eval_input(TaskType.CLASSIFICATION, str(model), str(raw))
+            try:
+                self.assertIsNotNone(prep)
+                self.assertIn("Crop", note)
+                processed = collect_images_for_test(Path(new_path) / "OK")
+                self.assertEqual(imread_unicode(processed[0]).shape[:2], (128, 128))
+                self.assertEqual(Path(prep.original(str(processed[0]))), (raw / "OK" / "a.jpg").resolve())
+            finally:
+                prep.cleanup()
+
+            # Auto-label: predictions are mapped back onto the raw image
+            raw_img = raw / "OK" / "a.jpg"
+            paths, prep, inv, note = prepare_autolabel_input(str(model), [raw_img])
+            try:
+                self.assertIsNotNone(prep)
+                key = str(raw_img.resolve())
+                box = Annotation(0, "bbox", [(0.0, 16.0), (128.0, 112.0)])  # full processed width
+                (mapped,) = map_annotations_to_raw([box], inv[key], (400, 300))
+                (x1, y1), (x2, y2) = mapped.points
+                self.assertAlmostEqual(x1, 80.0, delta=1.0)  # 20% left crop of a 400px-wide image
+                self.assertAlmostEqual(x2, 400.0, delta=1.0)
+            finally:
+                prep.cleanup()
+
+    def test_yolo_labels_follow_preprocessing_in_eval(self) -> None:
+        import yaml as _yaml
+
+        from core.preprocess_engine import write_preprocess_marker  # noqa: F401
+        from core.preprocess_link import _transform_yolo_line
+        from core.preprocess_engine import preprocess_geometry
+
+        cfg = PreprocessConfig(rotate_deg=90, resize_w=100, resize_h=100, resize_mode="stretch")
+        M, new_wh = preprocess_geometry(200, 400, cfg)  # raw 400x200
+        # box covering the left half of the raw image -> after 90° CW it is the top half
+        line = _transform_yolo_line("0 0.25 0.5 0.5 1.0", M, (400, 200), new_wh, TaskType.DETECTION)
+        cid, cx, cy, bw, bh = line.split()
+        self.assertAlmostEqual(float(cx), 0.5, places=3)
+        self.assertAlmostEqual(float(cy), 0.25, places=3)
+        self.assertAlmostEqual(float(bw), 1.0, places=3)
+        self.assertAlmostEqual(float(bh), 0.5, places=3)
+        self.assertTrue(_yaml)
+
+    def test_anomaly_threshold_what_if(self) -> None:
+        from core.backend_base import EvalResult, SampleEvalRecord
+        from core.backends.anomaly_backend import anomaly_threshold_suggestions, apply_anomaly_threshold
+
+        samples = [SampleEvalRecord(f"ok{i}", "OK", "", s, False) for i, s in enumerate([0.1, 0.2, 0.3, 0.45])] + [
+            SampleEvalRecord(f"ng{i}", "NG", "", s, False) for i, s in enumerate([0.4, 0.7, 0.9])
+        ]
+        res = EvalResult(task=TaskType.ANOMALY, metrics={}, class_names=["OK", "NG"], samples=samples)
+        apply_anomaly_threshold(res, 0.5)
+        self.assertAlmostEqual(res.metrics["Tỷ lệ lọt lỗi (FN)"], 1 / 3)
+        sug = anomaly_threshold_suggestions(res)
+        self.assertAlmostEqual(sug["zero_escape"], 0.4)
+        apply_anomaly_threshold(res, sug["zero_escape"])
+        self.assertEqual(res.metrics["Tỷ lệ lọt lỗi (FN)"], 0.0)
+        self.assertAlmostEqual(res.metrics["Tỷ lệ báo giả (FP)"], 0.25)
+        self.assertEqual(sum(s.is_error for s in res.samples), 1)
+
+        from core.anomaly_engine import AnomalyDetector
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mp = Path(tmp) / "m.npz"
+            np.savez_compressed(str(mp), memory_bank=np.zeros((2, 3), np.float32), threshold=np.array([0.5], np.float32),
+                                ok_mean=np.array([0.1], np.float32), ok_std=np.array([0.1], np.float32),
+                                img_size=np.array([224], np.int32))
+            AnomalyDetector.update_threshold_in_file(mp, 0.4)
+            self.assertAlmostEqual(float(np.load(str(mp))["threshold"][0]), 0.4, places=5)
+
+    def test_torchvision_class_balance(self) -> None:
+        import core.backends  # noqa: F401
+        from core.backend_base import BackendRegistry, TrainCallbacks, TrainConfig
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for split in ("train", "val"):
+                for cname, n in (("OK", 12), ("NG", 2)):
+                    for i in range(n):
+                        imwrite_unicode(root / "ds" / split / cname / f"{i}.png", _make_dummy_image(48, 48))
+            logs = []
+            BackendRegistry.get("torchvision_cls").train(
+                TrainConfig(TaskType.CLASSIFICATION, str(root / "ds"), "tv:resnet18", "torchvision_cls", "cpu",
+                            epochs=1, imgsz=64, batch=4, project_dir=str(root / "runs"), class_balance=True),
+                TrainCallbacks(on_log=logs.append, on_epoch=lambda _: None, is_stop_requested=lambda: False),
+            )
+            self.assertTrue(any("Cân bằng lớp: BẬT" in m for m in logs))
+            self.assertTrue(any("NG=2" in m for m in logs))
+
+    def test_logging_hook_writes_file(self) -> None:
+        import sys as _sys
+
+        from core.app_logging import setup_logging
+
+        import threading as _threading
+
+        seen = []
+        old_hook = _sys.excepthook
+        old_thread_hook = _threading.excepthook
+        try:
+            log_path = setup_logging(on_unhandled=lambda s, p: seen.append(s))
+            try:
+                raise ValueError("boom-test")
+            except ValueError:
+                _sys.excepthook(*_sys.exc_info())
+            self.assertTrue(seen and "boom-test" in seen[0])
+            self.assertIn("boom-test", Path(log_path).read_text(encoding="utf-8"))
+        finally:
+            _sys.excepthook = old_hook
+            _threading.excepthook = old_thread_hook
+
+    def test_gui_settings_filter_and_csv(self) -> None:
+        from PySide6.QtWidgets import QApplication
+
+        from ui.main_window import MainWindow
+
+        app = QApplication.instance() or QApplication([])
+        settings_file = Path(os.environ["VTDL_SETTINGS_FILE"])
+        if settings_file.exists():
+            settings_file.unlink()
+        win = MainWindow()
+        win.train_tab.spin_epochs.setValue(77)
+        win.train_tab.spin_workers.setValue(3)
+        win.eval_tab.test_edit.setText("C:/some/test")
+        win._save_settings()
+        win2 = MainWindow()
+        self.assertEqual(win2.train_tab.spin_epochs.value(), 77)
+        self.assertEqual(win2.train_tab.spin_workers.value(), 3)
+        self.assertEqual(win2.eval_tab.test_edit.text(), "C:/some/test")
+
+        # Label list: sub-folder names, filter, search, next-unlabeled
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for d in ("track_000", "track_001"):
+                for i in range(2):
+                    imwrite_unicode(root / d / f"f{i}.png", _make_dummy_image(64, 64))
+            lt = win2.label_tab
+            lt.open_folder_path(root)
+            texts = [lt.img_list.item(i).text() for i in range(lt.img_list.count())]
+            self.assertTrue(any("track_001/f0.png" in t for t in texts))
+            first = lt._current_img_path
+            lt.store.set_annotations(first, [Annotation(0, "image", [])], record_undo=False)
+            lt.cmb_img_filter.setCurrentIndex(1)  # unlabeled only
+            self.assertEqual(lt.img_list.count(), 3)
+            lt.img_search_edit.setText("track_001")
+            self.assertEqual(lt.img_list.count(), 2)
+            lt._next_unlabeled_image()
+            self.assertFalse(lt.store.is_labeled(lt._current_img_path))
+            self.assertNotEqual(lt._current_img_path, first)
+
+            self.assertEqual(win2.eval_tab._format_metric("Số vật thể lọt (FN)", 13.0), "13")
+            self.assertEqual(win2.eval_tab._format_metric("Tỷ lệ lọt lỗi (FN)", 0.25), "25.00%")
+            # close while the project folder still exists (closing saves the project)
+            win.close()
+            win2.close()
+            app.processEvents()
+
+
+class TestRunsLayout(unittest.TestCase):
+    def test_train_and_eval_go_to_runs_train_and_runs_eval(self) -> None:
+        import core.backends  # noqa: F401
+        from core.eval_engine import EvalWorker
+        from core.run_dirs import runs_root
+        from core.train_engine import TrainWorker
+        from core.backend_base import TrainConfig
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            old = os.environ.get("VTDL_RUNS_DIR")
+            os.environ["VTDL_RUNS_DIR"] = str(root / "runs")
+            try:
+                for split in ("train", "val", "test"):
+                    for cname in ("OK", "NG"):
+                        for i in range(2):
+                            imwrite_unicode(root / "ds" / split / cname / f"{i}.png", _make_dummy_image(48, 48))
+                done = []
+                tw = TrainWorker(TrainConfig(TaskType.CLASSIFICATION, str(root / "ds"), "tv:resnet18", "torchvision_cls",
+                                             "cpu", epochs=1, imgsz=64, batch=4, run_name="my run"))
+                tw.finished_signal.connect(lambda ok, msg, best: done.append((ok, best)))
+                tw.run()
+                ok, best = done[0]
+                self.assertTrue(ok)
+                run_dir = Path(best).parent
+                self.assertEqual(run_dir.parent, runs_root() / "train")
+                self.assertTrue(run_dir.name.endswith("_cls_my_run"))
+                self.assertTrue((run_dir / "train_log.txt").is_file())
+
+                outs = []
+                for _ in range(2):  # two evaluations never overwrite each other
+                    ew = EvalWorker(TaskType.CLASSIFICATION, best, str(root / "ds"), device="cpu")
+                    ew.finished_signal.connect(lambda ok, msg, res: outs.append(res))
+                    ew.run()
+                eval_dirs = {Path(r.out_dir) for r in outs}
+                self.assertEqual(len(eval_dirs), 2)
+                for d in eval_dirs:
+                    self.assertEqual(d.parent, runs_root() / "eval")
+                    self.assertTrue(d.name.endswith("_cls_my_run") or "_cls_my_run_" in d.name, d.name)
+                    for f in ("confusion_matrix.png", "results.csv", "results_metrics.csv"):
+                        self.assertTrue((d / f).is_file(), f)
+                self.assertEqual(sorted(p.name for p in (root / "runs").iterdir()), ["eval", "train"])
+            finally:
+                if old is None:
+                    os.environ.pop("VTDL_RUNS_DIR", None)
+                else:
+                    os.environ["VTDL_RUNS_DIR"] = old
+
+
+class TestEvalOverlay(unittest.TestCase):
+    def test_match_details_and_preview_rendering_all_tasks(self) -> None:
+        from PySide6.QtWidgets import QApplication
+
+        from core.backend_base import SampleEvalRecord
+        from core.backends.yolo_backend import _match_details
+        from ui.widgets.eval_overlay import render_sample
+
+        gts = [(0, np.array([0, 0, 10, 10.0])), (1, np.array([20, 20, 30, 30.0])), (1, np.array([60, 60, 70, 70.0]))]
+        preds = [(0, np.array([0, 0, 10, 10.0]), 0.9), (0, np.array([20, 20, 30, 30.0]), 0.8), (2, np.array([90, 90, 99, 99.0]), 0.7)]
+        self.assertEqual(_match_details(gts, preds), (["match", "wrong_cls", "missed"], ["match", "wrong_cls", "false"]))
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmp:
+            img_p = Path(tmp) / "x.png"
+            imwrite_unicode(img_p, _make_dummy_image(120, 90))
+            objs = [
+                {"src": "gt", "name": "vết nứt", "shape": "bbox", "points": [[10, 10], [50, 50]], "conf": None, "status": "missed"},
+                {"src": "pred", "name": "lõm", "shape": "poly", "points": [[60, 10], [100, 20], [80, 60]], "conf": 0.4, "status": "false"},
+            ]
+            cases = [
+                (TaskType.CLASSIFICATION, SampleEvalRecord(str(img_p), "Táo", "Đào", 0.8, True, "Đoán sai")),
+                (TaskType.DETECTION, SampleEvalRecord(str(img_p), "1 obj", "1 obj", 0.4, True, "Lọt lỗi 1", None, objs)),
+                (TaskType.ANOMALY, SampleEvalRecord(str(img_p), "OK", "OK", 0.1, False, "Chính xác", _make_dummy_image(120, 90))),
+            ]
+            for task, smp in cases:
+                pm = render_sample(smp, task, 500, 400, threshold=0.3)
+                self.assertFalse(pm.isNull(), task)
+                self.assertLessEqual(pm.width(), 500)
+                self.assertLessEqual(pm.height(), 400)
+        self.assertIsNotNone(app)
 
 
 def collect_images_for_test(folder: Path):

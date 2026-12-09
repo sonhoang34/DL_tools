@@ -8,12 +8,13 @@ import cv2
 import numpy as np
 import torch
 import torch.nn as nn
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
 import torchvision.models as tv_models
 
 from core.backend_base import BaseModelBackend, EvalResult, SampleEvalRecord, TrainCallbacks, TrainConfig
-from core.io_utils import collect_images, get_app_dir, imread_unicode, resolve_cls_eval_dir
+from core.io_utils import collect_images, get_app_dir, imread_unicode, resolve_cls_eval_dir, resolve_cls_root
 from core.metrics_utils import compute_prf_from_cm, render_confusion_matrix_image
+from core.run_dirs import model_label, new_run_dir
 from core.types import Annotation, TaskType
 
 TV_ARCHS = [
@@ -125,6 +126,13 @@ class _FolderClsDataset(Dataset):
         return _preprocess_tensor(img, self.imgsz), y
 
 
+def _seed_worker(worker_id: int) -> None:
+    # Give every DataLoader worker its own augmentation stream (otherwise all workers repeat the same one)
+    info = torch.utils.data.get_worker_info()
+    if info is not None:
+        info.dataset.rng = np.random.default_rng(int(torch.initial_seed()) % (2**32))
+
+
 def _scan_cls_split(split_dir: Path) -> Tuple[List[str], List[Tuple[Path, int]]]:
     class_dirs = [d for d in sorted(split_dir.iterdir()) if d.is_dir() and not d.name.startswith(".")]
     names = [d.name for d in class_dirs]
@@ -167,7 +175,7 @@ class TorchvisionClsBackend(BaseModelBackend):
         return model, class_names, imgsz
 
     def train(self, cfg: TrainConfig, cb: TrainCallbacks) -> Tuple[str, str]:
-        root = Path(cfg.dataset_path).resolve()
+        root = resolve_cls_root(cfg.dataset_path)
         train_dir = root / "train" if (root / "train").is_dir() else root
         val_dir = root / "val" if (root / "val").is_dir() else train_dir
 
@@ -211,20 +219,33 @@ class TorchvisionClsBackend(BaseModelBackend):
             model = _build_tv_model(arch, len(class_names), use_pretrained=True).to(device)
             cb.on_log(f"[{self.display_name}] Khởi tạo {arch} | Classes={len(class_names)} | Device={device}")
 
+        counts = np.bincount([y for _, y in train_samples], minlength=len(class_names))
+        cb.on_log("Số ảnh train theo lớp: " + ", ".join(f"{n}={int(c)}" for n, c in zip(class_names, counts)))
+        nonzero = counts[counts > 0]
+        if len(nonzero) > 1 and nonzero.max() >= 3 * nonzero.min() and not cfg.class_balance:
+            cb.on_log("Cảnh báo: dữ liệu mất cân bằng lớp (chênh ≥3 lần) — nên bật 'Cân bằng lớp'.")
+        sampler = None
+        if cfg.class_balance:
+            # Each class drawn with equal probability; epoch length unchanged
+            weights = [1.0 / max(1, counts[y]) for _, y in train_samples]
+            sampler = WeightedRandomSampler(weights, num_samples=len(train_samples), replacement=True)
+            cb.on_log("Cân bằng lớp: BẬT (lấy mẫu có trọng số theo nghịch đảo số ảnh mỗi lớp).")
+
+        n_workers = max(0, int(cfg.workers))
+        loader_kw = dict(
+            batch_size=max(1, cfg.batch),
+            num_workers=n_workers,
+            pin_memory=device.type == "cuda",
+            persistent_workers=n_workers > 0,
+        )
         train_loader = DataLoader(
             _FolderClsDataset(train_samples, imgsz, augment=True, seed=42),
-            batch_size=max(1, cfg.batch),
-            shuffle=True,
-            num_workers=0,
-            pin_memory=device.type == "cuda",
+            shuffle=sampler is None,
+            sampler=sampler,
+            worker_init_fn=_seed_worker,
+            **loader_kw,
         )
-        val_loader = DataLoader(
-            _FolderClsDataset(val_samples, imgsz),
-            batch_size=max(1, cfg.batch),
-            shuffle=False,
-            num_workers=0,
-            pin_memory=device.type == "cuda",
-        )
+        val_loader = DataLoader(_FolderClsDataset(val_samples, imgsz), shuffle=False, **loader_kw)
 
         criterion = nn.CrossEntropyLoss()
         lr = float(cfg.lr0)
@@ -236,8 +257,11 @@ class TorchvisionClsBackend(BaseModelBackend):
         patience = max(1, int(cfg.patience))
         epochs_no_improve = 0
 
-        out_dir = _next_run_dir(Path(cfg.project_dir or (get_app_dir() / "runs" / "torchvision_cls")), cfg.run_name or "exp")
-        out_dir.mkdir(parents=True, exist_ok=True)
+        if cfg.project_dir:
+            out_dir = _next_run_dir(Path(cfg.project_dir), cfg.run_name or "exp")
+            out_dir.mkdir(parents=True, exist_ok=True)
+        else:
+            out_dir = new_run_dir("train", cfg.task, cfg.run_name or "exp")
         cb.on_log(f"Thư mục lưu kết quả: {out_dir}")
         best_path = out_dir / "best.tvcls.pt"
         last_path = out_dir / "last.tvcls.pt"
@@ -330,7 +354,9 @@ class TorchvisionClsBackend(BaseModelBackend):
         iou: float,
         device: str,
         progress_cb: Optional[Callable[[int, int, str], None]] = None,
+        out_dir: Optional[str] = None,
     ) -> EvalResult:
+        od = Path(out_dir) if out_dir else new_run_dir("eval", task, model_label(model_path))
         dev_str = device if (device == "cpu" or torch.cuda.is_available()) else "cpu"
         dev = torch.device(f"cuda:{dev_str}" if dev_str != "cpu" else "cpu")
         model, model_names, imgsz = self._load_checkpoint(model_path, dev)
@@ -365,7 +391,7 @@ class TorchvisionClsBackend(BaseModelBackend):
 
         elapsed_ms = (time.perf_counter() - t0) * 1000.0 / max(1, len(samples))
         acc, prec, rec, f1 = compute_prf_from_cm(cm)
-        cm_path = render_confusion_matrix_image(cm, all_names, get_app_dir() / "runs" / "eval" / "cm_tv_cls.png")
+        cm_path = render_confusion_matrix_image(cm, all_names, od / "confusion_matrix.png")
         return EvalResult(
             task=TaskType.CLASSIFICATION,
             metrics={
@@ -382,6 +408,7 @@ class TorchvisionClsBackend(BaseModelBackend):
             cm_image_path=cm_path,
             samples=samples,
             speed_ms=elapsed_ms,
+            out_dir=str(od),
             summary_text=f"[TorchVision] Đánh giá Classification ({len(samples)} ảnh): Top-1 Acc={acc*100:.2f}%, F1={f1*100:.2f}%",
         )
 

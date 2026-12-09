@@ -92,13 +92,36 @@ def collect_images(folder: str | Path, recursive: bool = False) -> List[Path]:
     return files
 
 
+def resolve_cls_root(path: str | Path) -> Path:
+    """
+    Classification datasets are folders (train/ val/ test/<class>/). Accept a data.yaml as well:
+    use its 'path' entry (relative to the yaml) or the folder that contains it.
+    """
+    p = Path(path).resolve()
+    if p.is_file() and p.suffix.lower() in (".yaml", ".yml"):
+        try:
+            import yaml
+
+            data = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
+            base = data.get("path")
+            if base:
+                bp = Path(str(base))
+                bp = bp if bp.is_absolute() else (p.parent / bp)
+                if bp.is_dir():
+                    return bp.resolve()
+        except Exception:
+            pass
+        return p.parent
+    return p
+
+
 def resolve_cls_eval_dir(root: str | Path) -> Path:
     """
     Pick the folder holding <class>/ sub-folders for Classification evaluation:
     <root>/test if present, else <root>/val when <root> is a train/val/test split root,
-    else <root> itself (already a <class>/ folder).
+    else <root> itself (already a <class>/ folder). <root> may also be a data.yaml.
     """
-    r = Path(root).resolve()
+    r = resolve_cls_root(root)
     if (r / "test").is_dir():
         return r / "test"
     if (r / "val").is_dir():

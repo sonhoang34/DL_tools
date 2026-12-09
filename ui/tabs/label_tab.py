@@ -59,6 +59,7 @@ class LabelTab(QWidget):
         self._current_img_bgr = None
         self._autolabel_worker: Optional[AutoLabelWorker] = None
         self._syncing_ui = False
+        self._row_to_idx: List[int] = []  # visible list row -> index in store.image_paths
 
         self._build_ui()
         self._setup_shortcuts()
@@ -141,6 +142,20 @@ class LabelTab(QWidget):
         self.img_stats_lbl = QLabel("Ảnh: 0 | Đã nhãn: 0")
         self.img_stats_lbl.setStyleSheet("font-weight: 600; color: #9FB0C3;")
         left_lay.addWidget(self.img_stats_lbl)
+
+        filter_row = QHBoxLayout()
+        self.cmb_img_filter = QComboBox()
+        self.cmb_img_filter.addItem("Tất cả ảnh", "all")
+        self.cmb_img_filter.addItem("Chưa gán nhãn", "unlabeled")
+        self.cmb_img_filter.addItem("Đã gán nhãn", "labeled")
+        self.cmb_img_filter.currentIndexChanged.connect(self._refresh_image_list)
+        filter_row.addWidget(self.cmb_img_filter, 1)
+        left_lay.addLayout(filter_row)
+        self.img_search_edit = QLineEdit()
+        self.img_search_edit.setPlaceholderText("Tìm theo tên / thư mục...")
+        self.img_search_edit.setClearButtonEnabled(True)
+        self.img_search_edit.textChanged.connect(self._refresh_image_list)
+        left_lay.addWidget(self.img_search_edit)
 
         self.img_list = QListWidget()
         self.img_list.currentRowChanged.connect(self._on_image_selected)
@@ -275,6 +290,7 @@ class LabelTab(QWidget):
         QShortcut(QKeySequence.StandardKey.Redo, self, self._do_redo)
         QShortcut(QKeySequence("A"), self, self._prev_image)
         QShortcut(QKeySequence("D"), self, self._next_image)
+        QShortcut(QKeySequence("N"), self, self._next_unlabeled_image)
         for num in range(1, 10):
             QShortcut(QKeySequence(str(num)), self, lambda n=num: self._select_class_by_hotkey(n - 1))
 
@@ -368,30 +384,56 @@ class LabelTab(QWidget):
         except Exception as ex:
             QMessageBox.critical(self, "Lỗi nạp Dataset", str(ex))
 
-    def _refresh_image_list(self) -> None:
-        cur_row = self.img_list.currentRow()
+    def _display_name(self, p: Path) -> str:
+        """Relative path when images come from sub-folders, so equal file names stay distinguishable."""
+        root = self.store.root_dir
+        if root is not None:
+            try:
+                return Path(p).resolve().relative_to(root.resolve()).as_posix()
+            except ValueError:
+                pass
+        return Path(p).name
+
+    def _refresh_image_list(self, *_args) -> None:
+        cur_path = self._current_img_path
+        mode = self.cmb_img_filter.currentData() if hasattr(self, "cmb_img_filter") else "all"
+        needle = self.img_search_edit.text().strip().lower() if hasattr(self, "img_search_edit") else ""
         self.img_list.blockSignals(True)
         self.img_list.clear()
-        for p in self.store.image_paths:
-            mark = "✓" if self.store.is_labeled(p) else "○"
-            item = QListWidgetItem(f"{mark}  {p.name}")
-            if self.store.is_labeled(p):
+        self._row_to_idx = []
+        select_row = -1
+        for idx, p in enumerate(self.store.image_paths):
+            labeled = self.store.is_labeled(p)
+            if (mode == "labeled" and not labeled) or (mode == "unlabeled" and labeled):
+                continue
+            name = self._display_name(p)
+            if needle and needle not in name.lower():
+                continue
+            item = QListWidgetItem(f"{'✓' if labeled else '○'}  {name}")
+            item.setToolTip(str(p))
+            if labeled:
                 item.setForeground(QColor("#3FB950"))
             self.img_list.addItem(item)
+            if cur_path is not None and p == cur_path:
+                select_row = len(self._row_to_idx)
+            self._row_to_idx.append(idx)
         self.img_list.blockSignals(False)
-        if 0 <= cur_row < self.img_list.count():
-            self.img_list.setCurrentRow(cur_row)
+        if select_row >= 0:
+            self.img_list.blockSignals(True)
+            self.img_list.setCurrentRow(select_row)
+            self.img_list.blockSignals(False)
         total, labeled, total_anns = self.store.stats()
-        self.img_stats_lbl.setText(f"Ảnh: {total} | Đã nhãn: {labeled} | Tổng nhãn: {total_anns}")
+        shown = f" | Đang hiện: {len(self._row_to_idx)}" if len(self._row_to_idx) != total else ""
+        self.img_stats_lbl.setText(f"Ảnh: {total} | Đã nhãn: {labeled} | Tổng nhãn: {total_anns}{shown}")
 
     def _on_image_selected(self, row: int) -> None:
-        if row < 0 or row >= len(self.store.image_paths):
+        if row < 0 or row >= len(self._row_to_idx):
             self._current_img_path = None
             self._current_img_bgr = None
             self.canvas.set_image_bgr(None)
             self._update_undo_buttons()
             return
-        p = self.store.image_paths[row]
+        p = self.store.image_paths[self._row_to_idx[row]]
         self._current_img_path = p
         self._current_img_bgr = imread_unicode(p)
         anns = self.store.get_annotations(p)
@@ -409,6 +451,30 @@ class LabelTab(QWidget):
         r = self.img_list.currentRow()
         if r >= 0 and r + 1 < self.img_list.count():
             self.img_list.setCurrentRow(r + 1)
+
+    def _next_unlabeled_image(self) -> None:
+        """Jump (N) to the next image without labels, wrapping around; widens the filter if needed."""
+        paths = self.store.image_paths
+        if not paths:
+            return
+        start = 0
+        if self._current_img_path is not None and self._current_img_path in paths:
+            start = paths.index(self._current_img_path) + 1
+        for k in range(len(paths)):
+            idx = (start + k) % len(paths)
+            if self.store.is_labeled(paths[idx]):
+                continue
+            if idx not in self._row_to_idx:
+                self.img_search_edit.blockSignals(True)
+                self.img_search_edit.clear()
+                self.img_search_edit.blockSignals(False)
+                self.cmb_img_filter.blockSignals(True)
+                self.cmb_img_filter.setCurrentIndex(0)
+                self.cmb_img_filter.blockSignals(False)
+                self._refresh_image_list()
+            self.img_list.setCurrentRow(self._row_to_idx.index(idx))
+            return
+        self.status_message.emit("Tất cả ảnh đều đã được gán nhãn.")
 
     # --- Classes CRUD ---
     def _refresh_class_list(self) -> None:
@@ -559,7 +625,7 @@ class LabelTab(QWidget):
         if row >= 0 and self._current_img_path is not None:
             labeled = self.store.is_labeled(self._current_img_path)
             item = self.img_list.item(row)
-            item.setText(f"{'✓' if labeled else '○'}  {self._current_img_path.name}")
+            item.setText(f"{'✓' if labeled else '○'}  {self._display_name(self._current_img_path)}")
             item.setForeground(QColor("#3FB950") if labeled else QColor("#E6EDF3"))
         total, labeled, total_anns = self.store.stats()
         self.img_stats_lbl.setText(f"Ảnh: {total} | Đã nhãn: {labeled} | Tổng nhãn: {total_anns}")
