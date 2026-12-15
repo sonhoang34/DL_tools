@@ -8,7 +8,7 @@ python main.py
 ```
 Hoặc nhấp đúp vào `run.bat`.
 
-*(Nếu muốn chạy offline sẵn các trọng số pretrained, copy các file `.pt` / `.pth` như `yolo11n.pt`, `yolo11n-cls.pt`, `yolo11n-obb.pt`, `yolo11n-seg.pt`, `resnet18-f37072fd.pth` vào thư mục `models/`.)*
+*(Backend **Ultralytics** dùng được mọi đời model của Ultralytics: YOLO26, YOLO11, YOLOv8… Nếu muốn chạy offline, copy các file `.pt` / `.pth` như `yolo26n.pt`, `yolo26n-cls.pt`, `yolo11n-obb.pt`, `yolo11n-seg.pt`, `resnet18-f37072fd.pth` vào thư mục `models/` — mọi file `.pt` trong đó đều tự hiện trong danh sách model.)*
 
 ## Các chức năng chính
 
@@ -27,7 +27,6 @@ Hoặc nhấp đúp vào `run.bat`.
   - **Chia theo nhóm** (thư mục con hoặc tiền tố tên file): mọi frame của cùng một track / video / lô luôn nằm chung một tập, tránh kết quả Test bị ảo do ảnh gần trùng nhau.
   - Ảnh gốc được sao chép nguyên vẹn (không chuyển sang PNG); chỉ ảnh Augment mới được mã hóa lại.
 - **Lưu dự án an toàn**: `_vtdl_project.json` được ghi nguyên tử, luôn giữ bản trước ở `_vtdl_project.json.bak`; file hỏng sẽ tự khôi phục từ bản sao lưu.
-- **Auto Label nhanh tích hợp**: nạp model `.pt`, gán nhãn ảnh hiện tại hoặc toàn bộ ảnh để sửa ngay trên canvas.
 
 ### 2. Tab Huấn luyện (Train + Valid)
 - Chọn kiểu bài toán (`Classification`, `Object Detection`, `OBB Detection`, `Segmentation`).
@@ -49,6 +48,11 @@ Hoặc nhấp đúp vào `run.bat`.
 
 ### 5. Tab Auto Label hàng loạt
 - Nạp model `.pt`, chạy dự đoán toàn bộ thư mục ảnh, xem trước kết quả rồi **chuyển sang Tab Gán nhãn để duyệt/sửa** hoặc **lưu thẳng thành Dataset**.
+- **Chọn lớp cần đánh nhãn**: bấm *Đọc lớp từ model* rồi tick các lớp muốn lấy (có ô tìm kiếm). Chỉ những lớp được chọn mới được thêm vào dự án — dùng model COCO để đánh "person" sẽ không còn kéo theo 80 lớp.
+- **Ảnh đã có nhãn**:
+  - *Chỉ ảnh chưa có nhãn* (mặc định): ảnh đã gán giữ nguyên.
+  - *Thêm vào nhãn cũ*: giữ nhãn vẽ tay, thêm dự đoán mới, bỏ nhãn trùng.
+  - *Thay thế nhãn của các lớp đã chọn*: lớp khác giữ nguyên.
 
 ## Thư mục kết quả (`runs/`)
 

@@ -298,7 +298,13 @@ class ProjectStore:
         except Exception:
             return None
 
-    def load_from_folder(self, folder: str | Path, image_paths: List[Path], default_task: Optional[TaskType] = None) -> bool:
+    def load_from_folder(
+        self,
+        folder: str | Path,
+        image_paths: List[Path],
+        default_task: Optional[TaskType] = None,
+        quarantine_corrupt: bool = True,
+    ) -> bool:
         """
         Load project JSON if present inside folder. Returns True if existing project found.
         If the main file is corrupt, falls back to the .bak copy; if both are unreadable the
@@ -335,7 +341,7 @@ class ProjectStore:
                         f"File dự án '{p.name}' bị hỏng hoặc thiếu — đã khôi phục từ bản sao lưu '{bak.name}'."
                     )
                 return True
-            if candidates:
+            if candidates and quarantine_corrupt:
                 # Every copy is unreadable: move the corrupt file aside so the next save cannot destroy it
                 stamp = time.strftime("%Y%m%d-%H%M%S")
                 kept = p.with_name(f"{p.stem}.corrupt-{stamp}{p.suffix}")

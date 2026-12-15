@@ -101,6 +101,7 @@ class LabelingCanvas(QWidget):
         self.setMinimumSize(200, 160)
 
         self.read_only = read_only
+        self.empty_text = "Chưa có ảnh — Bấm 'Mở thư mục ảnh' hoặc 'Nạp Dataset'"
         self._pixmap: QPixmap = QPixmap()
         self._img_w: int = 0
         self._img_h: int = 0
@@ -595,7 +596,7 @@ class LabelingCanvas(QWidget):
         if self._pixmap.isNull():
             p.setPen(QColor("#6E7F91"))
             p.setFont(QFont("Segoe UI", 12))
-            p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "Chưa có ảnh — Bấm 'Mở thư mục ảnh' hoặc 'Nạp Dataset'")
+            p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, self.empty_text)
             return
 
         # Draw image

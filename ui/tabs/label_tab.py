@@ -1,14 +1,13 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import List, Optional
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QIcon, QKeySequence, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
-    QDoubleSpinBox,
     QFileDialog,
     QGroupBox,
     QHBoxLayout,
@@ -17,7 +16,6 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMessageBox,
-    QProgressBar,
     QPushButton,
     QSizePolicy,
     QSlider,
@@ -27,13 +25,11 @@ from PySide6.QtWidgets import (
 )
 
 from core.augmentation import AugmentConfig
-from core.autolabel_engine import AutoLabelWorker
 from core.dataset_io import ExportSummary, export_dataset, load_existing_dataset
 from core.io_utils import collect_images, imread_unicode
 from core.project_store import ProjectStore
 from core.task_registry import TaskRegistry
-from core.train_engine import get_available_devices
-from core.types import Annotation, ClassConfig, TaskType
+from core.types import Annotation, TaskType
 from ui.widgets.augment_dialog import AugmentPreviewDialog
 from ui.widgets.canvas import LabelingCanvas
 from ui.widgets.class_dialog import ClassEditDialog
@@ -47,6 +43,9 @@ def _make_color_icon(hex_color: str) -> QIcon:
 
 
 class LabelTab(QWidget):
+    LEFT_PANEL_WIDTH = 240
+    RIGHT_PANEL_WIDTH = 340
+
     dataset_exported = Signal(object, str)  # (TaskType, dataset_path)
     status_message = Signal(str)
 
@@ -57,7 +56,6 @@ class LabelTab(QWidget):
         self.aug_config = AugmentConfig()
         self._current_img_path: Optional[Path] = None
         self._current_img_bgr = None
-        self._autolabel_worker: Optional[AutoLabelWorker] = None
         self._syncing_ui = False
         self._row_to_idx: List[int] = []  # visible list row -> index in store.image_paths
 
@@ -202,7 +200,7 @@ class LabelTab(QWidget):
         center_lay.addLayout(disp_bar)
         splitter.addWidget(center_panel)
 
-        # Right column: Classes + Current Annotations + Quick Auto-Label
+        # Right column: Classes + Current Annotations
         right_panel = QWidget()
         right_lay = QVBoxLayout(right_panel)
         right_lay.setContentsMargins(0, 0, 0, 0)
@@ -239,51 +237,30 @@ class LabelTab(QWidget):
         ann_lay.addWidget(self.ann_list)
         right_lay.addWidget(ann_box, 2)
 
-        # 3) Integrated Quick Auto-Label box
-        auto_box = QGroupBox("⚡ Auto Label nhanh (dùng Model có sẵn)")
-        auto_lay = QVBoxLayout(auto_box)
-        m_row = QHBoxLayout()
-        self.auto_model_edit = QLineEdit()
-        self.auto_model_edit.setPlaceholderText("Chọn file model .pt...")
-        btn_browse_m = QPushButton("...")
-        btn_browse_m.setFixedWidth(34)
-        btn_browse_m.clicked.connect(self._browse_autolabel_model)
-        m_row.addWidget(self.auto_model_edit)
-        m_row.addWidget(btn_browse_m)
-        auto_lay.addLayout(m_row)
-
-        p_row = QHBoxLayout()
-        p_row.addWidget(QLabel("Conf:"))
-        self.auto_conf_spin = QDoubleSpinBox()
-        self.auto_conf_spin.setRange(0.05, 0.95)
-        self.auto_conf_spin.setSingleStep(0.05)
-        self.auto_conf_spin.setValue(0.35)
-        p_row.addWidget(self.auto_conf_spin)
-
-        self.auto_dev_cmb = QComboBox()
-        for val, lbl in get_available_devices():
-            self.auto_dev_cmb.addItem(lbl, val)
-        p_row.addWidget(self.auto_dev_cmb)
-        auto_lay.addLayout(p_row)
-
-        ab_row = QHBoxLayout()
-        self.btn_auto_cur = QPushButton("Gán ảnh này")
-        self.btn_auto_cur.clicked.connect(lambda: self._run_quick_autolabel(all_images=False))
-        self.btn_auto_all = QPushButton("Gán tất cả ảnh")
-        self.btn_auto_all.setProperty("accent", "primary")
-        self.btn_auto_all.clicked.connect(lambda: self._run_quick_autolabel(all_images=True))
-        ab_row.addWidget(self.btn_auto_cur)
-        ab_row.addWidget(self.btn_auto_all)
-        auto_lay.addLayout(ab_row)
-
-        self.auto_prog = QProgressBar()
-        self.auto_prog.setVisible(False)
-        auto_lay.addWidget(self.auto_prog)
-        right_lay.addWidget(auto_box, 2)
-
         splitter.addWidget(right_panel)
-        splitter.setSizes([220, 680, 300])
+        splitter.setChildrenCollapsible(False)
+        # Only the image grows with the window; the side panels keep their working width
+        splitter.setStretchFactor(0, 0)
+        splitter.setStretchFactor(1, 1)
+        splitter.setStretchFactor(2, 0)
+        splitter.setSizes([self.LEFT_PANEL_WIDTH, 1000, self.RIGHT_PANEL_WIDTH])
         root.addWidget(splitter, 1)
+        self._splitter = splitter
+        self._panels_sized = False
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if not self._panels_sized:
+            self._panels_sized = True
+            QTimer.singleShot(0, self._size_panels)
+
+    def _size_panels(self) -> None:
+        total = sum(self._splitter.sizes())
+        if total <= 0:
+            return
+        left = max(self.LEFT_PANEL_WIDTH, self._splitter.widget(0).minimumSizeHint().width())
+        right = max(self.RIGHT_PANEL_WIDTH, self._splitter.widget(2).minimumSizeHint().width())
+        self._splitter.setSizes([left, max(300, total - left - right), right])
 
     def _setup_shortcuts(self) -> None:
         QShortcut(QKeySequence.StandardKey.Undo, self, self._do_undo)
@@ -318,10 +295,6 @@ class LabelTab(QWidget):
         self._update_task_hint()
         if message:
             self.status_message.emit(message)
-
-    def set_autolabel_model_path(self, path: str) -> None:
-        if path:
-            self.auto_model_edit.setText(path)
 
     # --- Task & Display ---
     def _on_task_changed(self) -> None:
@@ -703,86 +676,3 @@ class LabelTab(QWidget):
                 self.status_message.emit(f"Đã xuất Dataset tại: {summary.output_dir}")
             except Exception as ex:
                 QMessageBox.critical(self, "Lỗi xuất Dataset", str(ex))
-
-    # --- Quick Auto Label inside Tab 1 ---
-    def _browse_autolabel_model(self) -> None:
-        path, _ = QFileDialog.getOpenFileName(self, "Chọn model YOLO (.pt)", "", "YOLO Model (*.pt);;All Files (*.*)")
-        if path:
-            self.auto_model_edit.setText(path)
-
-    def _run_quick_autolabel(self, all_images: bool) -> None:
-        model_path = self.auto_model_edit.text().strip()
-        if not model_path or not Path(model_path).is_file():
-            QMessageBox.warning(self, "Thiếu model", "Vui lòng chọn file model .pt hợp lệ cho Auto Label.")
-            return
-        if not self.store.image_paths:
-            QMessageBox.warning(self, "Chưa có ảnh", "Hãy mở thư mục ảnh trước.")
-            return
-        targets = self.store.image_paths if all_images else ([self._current_img_path] if self._current_img_path else [])
-        if not targets:
-            return
-
-        self.btn_auto_cur.setEnabled(False)
-        self.btn_auto_all.setEnabled(False)
-        self.auto_prog.setVisible(True)
-        self.auto_prog.setValue(0)
-
-        self._autolabel_worker = AutoLabelWorker(
-            model_path=model_path,
-            image_paths=targets,
-            task=self.store.task,
-            conf=float(self.auto_conf_spin.value()),
-            device=str(self.auto_dev_cmb.currentData()),
-        )
-        self._autolabel_worker.progress_signal.connect(self._on_auto_progress)
-        self._autolabel_worker.finished_signal.connect(self._on_auto_finished)
-        self._autolabel_worker.start()
-
-    def _on_auto_progress(self, cur: int, total: int, msg: str) -> None:
-        self.auto_prog.setMaximum(max(1, total))
-        self.auto_prog.setValue(cur)
-        self.status_message.emit(msg)
-
-    def _on_auto_finished(
-        self,
-        ok: bool,
-        msg: str,
-        predictions: Dict[str, List[Annotation]],
-        class_names: List[str],
-        detected_task: TaskType,
-    ) -> None:
-        self.btn_auto_cur.setEnabled(True)
-        self.btn_auto_all.setEnabled(True)
-        self.auto_prog.setVisible(False)
-        if not ok:
-            QMessageBox.critical(self, "Lỗi Auto Label", msg)
-            return
-
-        # Sync task & classes from model
-        self.store.task = detected_task
-        idx = self.cmb_task.findData(detected_task)
-        if idx >= 0:
-            self._syncing_ui = True
-            self.cmb_task.setCurrentIndex(idx)
-            self._syncing_ui = False
-        self.canvas.set_task(detected_task)
-
-        with self.store.batch():
-            idx_to_cid = self.store.ensure_classes(class_names)
-            for img_str, anns in predictions.items():
-                remapped = [
-                    Annotation(idx_to_cid.get(a.class_id, a.class_id), a.shape_type, a.points, a.confidence, dict(a.extra))
-                    for a in anns
-                ]
-                self.store.set_annotations(img_str, remapped, record_undo=True)
-
-        self._refresh_class_list()
-        self._refresh_image_list()
-        if self._current_img_path is not None:
-            anns = self.store.get_annotations(self._current_img_path)
-            self.canvas.set_annotations(anns)
-            self._refresh_ann_list(anns)
-            self._update_undo_buttons()
-        self._update_task_hint()
-        self.status_message.emit(msg)
-        QMessageBox.information(self, "Auto Label hoàn tất", msg)

@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 from PySide6.QtCore import QThread, Signal
 
 import core.backends  # noqa: F401
+from .autolabel_merge import filter_predictions
 from .backend_base import BackendRegistry
 from .io_utils import read_image_size
 from .preprocess_link import map_annotations_to_raw, prepare_autolabel_input
@@ -28,9 +29,11 @@ class AutoLabelWorker(QThread):
         iou: float = 0.50,
         device: str = "cpu",
         backend_id: Optional[str] = None,
+        class_filter: Optional[List[str]] = None,
         parent=None,
     ) -> None:
         super().__init__(parent)
+        self.class_filter = list(class_filter) if class_filter is not None else None
         self.model_path = model_path
         self.image_paths = list(image_paths)
         self.task = task
@@ -69,8 +72,13 @@ class AutoLabelWorker(QThread):
                         anns = map_annotations_to_raw(anns, inverse[orig], read_image_size(orig))
                     remapped[orig] = anns
                 predictions = remapped
+            predictions = filter_predictions(predictions, class_names, self.class_filter)
             total_anns = sum(len(v) for v in predictions.values())
             msg = f"[{backend.display_name}] Auto-Label hoàn tất ({effective_task.short_name}): {len(predictions)} ảnh, tạo {total_anns} nhãn."
+            if self.class_filter is not None:
+                msg += f"\nChỉ đánh nhãn {len(self.class_filter)} lớp đã chọn: {', '.join(self.class_filter[:8])}" + (
+                    "…" if len(self.class_filter) > 8 else ""
+                )
             if note:
                 msg += f"\n{note}"
             self.finished_signal.emit(True, msg, predictions, class_names, effective_task)
@@ -80,3 +88,17 @@ class AutoLabelWorker(QThread):
         finally:
             if prep is not None:
                 prep.cleanup()
+
+
+def read_model_class_names(model_path: str, task: TaskType, backend_id: Optional[str] = None) -> Optional[List[str]]:
+    """Ask the backend that owns this model which classes it predicts."""
+    backend = BackendRegistry.resolve_for_model(model_path, task, backend_id)
+    return backend.model_class_names(model_path)
+
+
+def read_model_info(
+    model_path: str, task: TaskType, backend_id: Optional[str] = None
+) -> Tuple[Optional[List[str]], Optional[TaskType]]:
+    """(class names, task the model was trained for) — lets the UI follow the model's real task."""
+    backend = BackendRegistry.resolve_for_model(model_path, task, backend_id)
+    return backend.model_info(model_path)

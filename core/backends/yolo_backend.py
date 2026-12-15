@@ -25,11 +25,21 @@ from core.types import Annotation, TaskType
 INFER_BATCH = 16
 MATCH_IOU = 0.5  # IoU needed for a prediction to count as finding a ground-truth object
 
+# Suggested pretrained weights (newest family first). Any other Ultralytics .pt placed in models/
+# (YOLOv5u, v8, v9, v10, 11, 12, 26, RT-DETR, custom trained...) is listed automatically.
+_YOLO_FAMILIES = ("yolo26", "yolo11")
+_YOLO_SIZES = ("n", "s", "m")
+
+
+def _catalog(suffix: str) -> List[str]:
+    return [f"{fam}{size}{suffix}.pt" for fam in _YOLO_FAMILIES for size in _YOLO_SIZES] + [f"yolov8n{suffix}.pt"]
+
+
 YOLO_PRETRAINED_CATALOG: Dict[TaskType, List[str]] = {
-    TaskType.CLASSIFICATION: ["yolo11n-cls.pt", "yolo11s-cls.pt", "yolo11m-cls.pt", "yolov8n-cls.pt"],
-    TaskType.DETECTION: ["yolo11n.pt", "yolo11s.pt", "yolo11m.pt", "yolov8n.pt"],
-    TaskType.OBB: ["yolo11n-obb.pt", "yolo11s-obb.pt", "yolo11m-obb.pt", "yolov8n-obb.pt"],
-    TaskType.SEGMENTATION: ["yolo11n-seg.pt", "yolo11s-seg.pt", "yolo11m-seg.pt", "yolov8n-seg.pt"],
+    TaskType.CLASSIFICATION: _catalog("-cls"),
+    TaskType.DETECTION: _catalog(""),
+    TaskType.OBB: _catalog("-obb"),
+    TaskType.SEGMENTATION: _catalog("-seg"),
 }
 
 
@@ -247,7 +257,7 @@ def _simplify_polygon(poly: np.ndarray, max_points: int = 64) -> np.ndarray:
 
 class UltralyticsYOLOBackend(BaseModelBackend):
     backend_id = "ultralytics_yolo"
-    display_name = "Ultralytics YOLO (v8 / v11)"
+    display_name = "Ultralytics"
     supported_tasks = {
         TaskType.CLASSIFICATION,
         TaskType.DETECTION,
@@ -274,13 +284,42 @@ class UltralyticsYOLOBackend(BaseModelBackend):
                 results.append((name, f"{name} [Pretrained]"))
             seen.add(name.lower())
         if models_dir.is_dir():
+            task_suffix = {
+                TaskType.CLASSIFICATION: "-cls",
+                TaskType.OBB: "-obb",
+                TaskType.SEGMENTATION: "-seg",
+            }.get(task, "")
+            other_suffixes = ("-cls", "-obb", "-seg", "-pose", "-sem")
             for p in sorted(models_dir.glob("*.pt")):
+                low = p.stem.lower()
                 if p.name.lower().endswith(".tvcls.pt"):
+                    continue
+                # Official weights name their task (yolo11n-seg.pt): hide the ones for other tasks
+                tagged = next((sfx for sfx in other_suffixes if low.endswith(sfx)), "")
+                if tagged and tagged != task_suffix:
                     continue
                 if p.name.lower() not in seen:
                     results.append((str(p), f"{p.name} [Custom Local]"))
                     seen.add(p.name.lower())
         return results
+
+    def model_class_names(self, model_path: str) -> Optional[List[str]]:
+        return self.model_info(model_path)[0]
+
+    def model_info(self, model_path: str) -> Tuple[Optional[List[str]], Optional[TaskType]]:
+        ensure_local_yolo_config()
+        from ultralytics import YOLO
+
+        model = YOLO(model_path)
+        names = model.names
+        names_list = [str(names[k]) for k in sorted(names)] if isinstance(names, dict) else [str(n) for n in names]
+        task_map = {
+            "classify": TaskType.CLASSIFICATION,
+            "detect": TaskType.DETECTION,
+            "obb": TaskType.OBB,
+            "segment": TaskType.SEGMENTATION,
+        }
+        return names_list, task_map.get(getattr(model, "task", ""))
 
     def train(self, cfg: TrainConfig, cb: TrainCallbacks) -> Tuple[str, str]:
         ensure_local_yolo_config()

@@ -164,6 +164,11 @@ class TorchvisionClsBackend(BaseModelBackend):
                 items.append((str(p), f"{p.name} [Custom TorchVision]"))
         return items
 
+    def model_class_names(self, model_path: str) -> Optional[List[str]]:
+        if not (Path(model_path).is_file() and model_path.lower().endswith(".tvcls.pt")):
+            return None
+        return [str(n) for n in torch.load(model_path, map_location="cpu", weights_only=True).get("class_names", [])]
+
     def _load_checkpoint(self, model_path: str, device: torch.device) -> Tuple[nn.Module, List[str], int]:
         ckpt = torch.load(model_path, map_location=device, weights_only=True)
         arch = str(ckpt["arch"])

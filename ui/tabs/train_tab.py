@@ -151,7 +151,7 @@ class TrainTab(QWidget):
         self.cmb_cache.addItem("Không cache", "")
         self.cmb_cache.addItem("Cache RAM (nhanh, tốn RAM)", "ram")
         self.cmb_cache.addItem("Cache ổ đĩa", "disk")
-        self.cmb_cache.setToolTip("Chỉ áp dụng cho Ultralytics YOLO: giữ ảnh đã giải mã để các epoch sau nhanh hơn.")
+        self.cmb_cache.setToolTip("Chỉ áp dụng cho backend Ultralytics: giữ ảnh đã giải mã để các epoch sau nhanh hơn.")
         load_row.addWidget(self.spin_workers)
         load_row.addWidget(self.cmb_cache, 1)
         form.addRow("Nạp dữ liệu:", load_row)

@@ -976,6 +976,111 @@ class TestEvalOverlay(unittest.TestCase):
         self.assertIsNotNone(app)
 
 
+class TestAutoLabelClasses(unittest.TestCase):
+    def _store(self, root: Path, n: int = 3) -> ProjectStore:
+        st = ProjectStore()
+        st.autosave = False
+        st.root_dir = root
+        st.image_paths = [root / f"{i}.png" for i in range(n)]
+        st.classes = []
+        st.task = TaskType.DETECTION
+        return st
+
+    def test_class_filter_and_merge_modes(self) -> None:
+        from core.autolabel_merge import apply_autolabel
+
+        names = ["person", "car", "bus"]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            def preds():
+                return {
+                    str((root / "0.png").resolve()): [Annotation(0, "bbox", [(0, 0), (10, 10)], 0.9),
+                                                      Annotation(1, "bbox", [(20, 20), (40, 40)], 0.8)],
+                    str((root / "1.png").resolve()): [Annotation(2, "bbox", [(5, 5), (50, 50)], 0.7),
+                                                      Annotation(0, "bbox", [(60, 60), (80, 80)], 0.6)],
+                }
+
+            # Only the selected class is kept and only it is added to the project (no 80 COCO classes)
+            st = self._store(root)
+            st.add_class("vết nứt")
+            st.set_annotations(root / "1.png", [Annotation(0, "bbox", [(1, 1), (9, 9)])], record_undo=False)
+            stats = apply_autolabel(st, preds(), names, "unlabeled_only", ["person"])
+            self.assertEqual(sorted(c.name for c in st.classes), ["person", "vết nứt"])
+            self.assertEqual(stats.images_skipped_labeled, 1)
+            self.assertEqual(len(st.get_annotations(root / "0.png")), 1)  # car dropped
+            self.assertEqual(len(st.get_annotations(root / "1.png")), 1)  # manual label untouched
+
+            # append: keep the manual label, add new ones, skip duplicates on a second run
+            st = self._store(root)
+            manual = st.add_class("vết nứt").class_id
+            st.set_annotations(root / "1.png", [Annotation(manual, "bbox", [(1, 1), (9, 9)])], record_undo=False)
+            apply_autolabel(st, preds(), names, "append", None)
+            self.assertEqual(len(st.get_annotations(root / "1.png")), 3)
+            again = apply_autolabel(st, preds(), names, "append", None)
+            self.assertEqual(again.labels_added, 0)
+            self.assertGreaterEqual(again.duplicates_skipped, 2)
+
+            # replace: only labels of the selected classes are replaced
+            st = self._store(root)
+            manual = st.add_class("vết nứt").class_id
+            person = st.add_class("person").class_id
+            st.set_annotations(root / "1.png", [Annotation(manual, "bbox", [(1, 1), (9, 9)]),
+                                                Annotation(person, "bbox", [(90, 90), (99, 99)])], record_undo=False)
+            stats = apply_autolabel(st, preds(), names, "replace", ["person"])
+            anns = st.get_annotations(root / "1.png")
+            self.assertEqual(sorted(st.get_class(a.class_id).name for a in anns), ["person", "vết nứt"])
+            self.assertEqual(stats.labels_removed, 1)
+            self.assertTrue(st.can_undo(root / "1.png"))
+
+            # classification: a filtered-out prediction leaves the image unlabeled, never forced
+            st = self._store(root)
+            st.task = TaskType.CLASSIFICATION
+            cls_preds = {str((root / "0.png").resolve()): [Annotation(1, "image", [], 0.9)]}
+            apply_autolabel(st, cls_preds, ["OK", "NG"], "unlabeled_only", ["OK"])
+            self.assertFalse(st.is_labeled(root / "0.png"))
+
+    def test_model_class_names_and_worker_filter(self) -> None:
+        import ultralytics
+
+        import core.backends  # noqa: F401
+        from core.autolabel_engine import AutoLabelWorker, read_model_class_names
+
+        model = ROOT / "models" / "yolo11n.pt"
+        if not model.is_file():
+            self.skipTest("yolo11n.pt not available offline")
+        names = read_model_class_names(str(model), TaskType.DETECTION)
+        self.assertEqual(len(names), 80)
+        self.assertEqual(names[0], "person")
+        bus = Path(ultralytics.__file__).parent / "assets" / "bus.jpg"
+        out = []
+        w = AutoLabelWorker(str(model), [bus], TaskType.DETECTION, conf=0.3, device="cpu", class_filter=["bus"])
+        w.finished_signal.connect(lambda ok, msg, preds, n, t: out.append((ok, preds)))
+        w.run()
+        ok, preds = out[0]
+        self.assertTrue(ok)
+        anns = list(preds.values())[0]
+        self.assertTrue(anns)
+        self.assertTrue(all(names[a.class_id] == "bus" for a in anns))
+
+    def test_class_filter_widget(self) -> None:
+        from PySide6.QtWidgets import QApplication
+
+        from ui.widgets.class_filter import ClassFilterWidget
+
+        app = QApplication.instance() or QApplication([])
+        w = ClassFilterWidget(lambda: ["person", "car", "truck"])
+        self.assertIsNone(w.selected_names())  # not loaded -> no filter
+        self.assertTrue(w.load_from_model())
+        self.assertIsNone(w.selected_names())  # all ticked -> no filter
+        w.search_edit.setText("ca")
+        w._set_all(False)  # only the visible 'car' is unticked
+        self.assertEqual(w.selected_names(), ["person", "truck"])
+        w.set_class_names(["person", "car", "truck", "bus"])  # previous ticks kept, new class ticked
+        self.assertEqual(w.selected_names(), ["person", "truck", "bus"])
+        self.assertIsNotNone(app)
+
+
 def collect_images_for_test(folder: Path):
     from core.io_utils import collect_images
 

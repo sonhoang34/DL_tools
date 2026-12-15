@@ -93,6 +93,14 @@ class BaseModelBackend(ABC):
     def list_models(self, task: TaskType) -> List[Tuple[str, str]]:
         """Return [(model_value_or_path, display_label), ...] for the given task."""
 
+    def model_class_names(self, model_path: str) -> Optional[List[str]]:
+        """Class names the model can predict (None if unknown, e.g. an untrained architecture)."""
+        return None
+
+    def model_info(self, model_path: str) -> Tuple[Optional[List[str]], Optional[TaskType]]:
+        """(class names, task the model was trained for). Task None = unknown / backend has one task."""
+        return self.model_class_names(model_path), (next(iter(self.supported_tasks)) if len(self.supported_tasks) == 1 else None)
+
     def train(self, cfg: TrainConfig, cb: TrainCallbacks) -> Tuple[str, str]:
         """Run training and return (best_model_path, summary_message)."""
         raise NotImplementedError(f"Backend '{self.display_name}' chưa hỗ trợ train trực tiếp.")

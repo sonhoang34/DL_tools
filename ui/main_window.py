@@ -116,7 +116,6 @@ class MainWindow(QMainWindow):
 
     def _on_model_trained(self, task: TaskType, best_pt: str, dataset_path: str) -> None:
         self.eval_tab.set_model_and_dataset(task, best_pt, dataset_path)
-        self.label_tab.set_autolabel_model_path(best_pt)
         self.autolabel_tab.set_model_path(task, best_pt)
 
     def _on_anomaly_trained(self, task: TaskType, model_path: str, _unused: str) -> None:
@@ -130,7 +129,6 @@ class MainWindow(QMainWindow):
     def _running_workers(self) -> List[QThread]:
         candidates = [
             getattr(self.preprocess_tab, "_worker", None),
-            getattr(self.label_tab, "_autolabel_worker", None),
             getattr(self.train_tab, "_worker", None),
             getattr(self.eval_tab, "_worker", None),
             getattr(self.anomaly_tab, "_worker", None),
