@@ -51,8 +51,13 @@ class LabelTab(QWidget):
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
+        # Edits are written to disk shortly after the user pauses, not on every stroke
+        self._save_timer = QTimer(self)
+        self._save_timer.setSingleShot(True)
+        self._save_timer.setInterval(800)
+        self._save_timer.timeout.connect(lambda: self.store.flush())
         self.store = ProjectStore()
-        self.store.on_save_error = self._on_store_save_error
+        self._attach_store(self.store)
         self.aug_config = AugmentConfig()
         self._current_img_path: Optional[Path] = None
         self._current_img_bgr = None
@@ -279,9 +284,19 @@ class LabelTab(QWidget):
             self._save_error_shown = True
             QMessageBox.warning(self, "Không lưu được dự án", message)
 
+    def _attach_store(self, store: ProjectStore) -> None:
+        store.on_save_error = self._on_store_save_error
+        store.save_scheduler = self._save_timer.start
+
+    def flush_project(self) -> None:
+        """Write any pending edits now (before switching project, exporting, closing)."""
+        self._save_timer.stop()
+        self.store.flush()
+
     def load_external_store(self, store: ProjectStore, message: str = "") -> None:
+        self.flush_project()
         self.store = store
-        self.store.on_save_error = self._on_store_save_error
+        self._attach_store(self.store)
         idx = self.cmb_task.findData(store.task)
         if idx >= 0:
             self._syncing_ui = True
@@ -324,6 +339,7 @@ class LabelTab(QWidget):
             QMessageBox.information(self, "Không có ảnh", "Thư mục này không chứa file ảnh hợp lệ.")
             return
         task: TaskType = self.cmb_task.currentData()
+        self.flush_project()  # the previous folder's pending edits belong to the previous project file
         existed = self.store.load_from_folder(folder, imgs, default_task=task)
         idx = self.cmb_task.findData(self.store.task)
         if idx >= 0:
@@ -359,13 +375,8 @@ class LabelTab(QWidget):
 
     def _display_name(self, p: Path) -> str:
         """Relative path when images come from sub-folders, so equal file names stay distinguishable."""
-        root = self.store.root_dir
-        if root is not None:
-            try:
-                return Path(p).resolve().relative_to(root.resolve()).as_posix()
-            except ValueError:
-                pass
-        return Path(p).name
+        key = self.store.image_key(p)  # cached: relative POSIX path when inside the project folder
+        return key if not Path(key).is_absolute() else Path(p).name
 
     def _refresh_image_list(self, *_args) -> None:
         cur_path = self._current_img_path
@@ -455,8 +466,9 @@ class LabelTab(QWidget):
         self.cls_list.blockSignals(True)
         self.cls_list.clear()
         select_row = 0
+        counts = self.store.class_counts()  # one pass over all annotations instead of one per class
         for i, c in enumerate(self.store.classes):
-            cnt = self.store.count_annotations_for_class(c.class_id)
+            cnt = counts.get(c.class_id, 0)
             item = QListWidgetItem(
                 _make_color_icon(c.color),
                 f"[{i+1}] {c.name}  ({cnt})  |  {c.border_width}px  {int(c.overlay_alpha*100)}%",
@@ -659,6 +671,7 @@ class LabelTab(QWidget):
         if dlg.exec() == ExportDatasetDialog.DialogCode.Accepted:
             opts = dlg.get_options()
             try:
+                self.flush_project()
                 summary: ExportSummary = export_dataset(self.store, opts)
                 msg = (
                     f"Xuất Dataset thành công!\n"

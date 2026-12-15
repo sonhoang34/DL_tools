@@ -116,6 +116,7 @@ class LabelingCanvas(QWidget):
         self.show_labels: bool = True
         self.global_border_scale: float = 1.0
         self.global_alpha_override: Optional[float] = None  # None = use per-class overlay_alpha
+        self._static_cache = None  # (key, QPixmap) of the non-changing layer during an interaction
 
         # View transform
         self._scale: float = 1.0
@@ -588,23 +589,30 @@ class LabelingCanvas(QWidget):
         self.update()
 
     # --- Painting ---
-    def paintEvent(self, event) -> None:
-        p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        p.fillRect(self.rect(), QColor("#0B0F14"))
+    _INTERACTIVE_MODES = ("draw_bbox", "draw_obb_4pts", "draw_poly", "drag_vertex", "move_shape", "rotate_obb")
 
-        if self._pixmap.isNull():
-            p.setPen(QColor("#6E7F91"))
-            p.setFont(QFont("Segoe UI", 12))
-            p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, self.empty_text)
-            return
+    def _static_layer(self, target_rect: QRectF, skip_idx: int) -> QPixmap:
+        """Image + every annotation except skip_idx, rendered once per interaction (re-made on zoom/pan/resize)."""
+        key = (self.width(), self.height(), round(self._scale, 6), round(self._offset.x(), 2),
+               round(self._offset.y(), 2), skip_idx, len(self.annotations), id(self._pixmap))
+        if self._static_cache is not None and self._static_cache[0] == key:
+            return self._static_cache[1]
+        dpr = self.devicePixelRatioF()
+        layer = QPixmap(int(self.width() * dpr), int(self.height() * dpr))
+        layer.setDevicePixelRatio(dpr)
+        layer.fill(QColor("#0B0F14"))
+        lp = QPainter(layer)
+        lp.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        lp.drawPixmap(target_rect, self._pixmap, QRectF(self._pixmap.rect()))
+        self._paint_annotations(lp, target_rect, skip_idx=skip_idx)
+        lp.end()
+        self._static_cache = (key, layer)
+        return layer
 
-        # Draw image
-        target_rect = QRectF(self._offset.x(), self._offset.y(), self._img_w * self._scale, self._img_h * self._scale)
-        p.drawPixmap(target_rect, self._pixmap, QRectF(self._pixmap.rect()))
-
-        # Draw annotations
+    def _paint_annotations(self, p: QPainter, target_rect: QRectF, skip_idx: int = -1, only_idx: Optional[int] = None) -> None:
         for idx, ann in enumerate(self.annotations):
+            if idx == skip_idx or (only_idx is not None and idx != only_idx):
+                continue
             cfg = self.classes_map.get(ann.class_id)
             if cfg is not None and not cfg.visible:
                 continue
@@ -679,6 +687,35 @@ class LabelingCanvas(QWidget):
                 if is_sel and not self.read_only:
                     for pt in scr_pts:
                         self._draw_handle(p, pt, base_col)
+
+    def paintEvent(self, event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.fillRect(self.rect(), QColor("#0B0F14"))
+
+        if self._pixmap.isNull():
+            p.setPen(QColor("#6E7F91"))
+            p.setFont(QFont("Segoe UI", 12))
+            p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, self.empty_text)
+            return
+
+        # Draw image + annotations. While the user is drawing or dragging, everything that does
+        # not change (image + all other annotations) comes from a cached layer, so each mouse
+        # move only repaints the shape being edited instead of every object on the image.
+        target_rect = QRectF(self._offset.x(), self._offset.y(), self._img_w * self._scale, self._img_h * self._scale)
+        if self._mode in self._INTERACTIVE_MODES:
+            skip_idx = self.selected_idx if 0 <= self.selected_idx < len(self.annotations) else -1
+            p.drawPixmap(0, 0, self._static_layer(target_rect, skip_idx))
+            if skip_idx >= 0:
+                self._paint_annotations(p, target_rect, only_idx=skip_idx)
+        else:
+            self._static_cache = None
+            p.drawPixmap(target_rect, self._pixmap, QRectF(self._pixmap.rect()))
+            # The selected shape is always drawn last (on top), exactly as during dragging
+            sel = self.selected_idx if 0 <= self.selected_idx < len(self.annotations) else -1
+            self._paint_annotations(p, target_rect, skip_idx=sel)
+            if sel >= 0:
+                self._paint_annotations(p, target_rect, only_idx=sel)
 
         # Draw active draft shape
         if self._mode == "draw_bbox" and self._draw_start and self._draw_current:

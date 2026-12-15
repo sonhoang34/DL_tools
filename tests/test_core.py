@@ -468,8 +468,8 @@ class TestRobustness(unittest.TestCase):
             st = ProjectStore()
             st.load_from_folder(root, imgs)
             calls = []
-            orig_payload = st._payload
-            st._payload = lambda: (calls.append(1), orig_payload())[1]
+            orig_serialize = st._serialize
+            st._serialize = lambda: (calls.append(1), orig_serialize())[1]
             with st.batch():
                 for p in imgs:
                     st.set_annotations(p, [Annotation(0, "bbox", [(0, 0), (5, 5)])], record_undo=False)
@@ -1113,6 +1113,69 @@ class TestAutoLabelClasses(unittest.TestCase):
         self.assertEqual(w.selected_names(), ["person", "truck"])
         w.set_class_names(["person", "car", "truck", "bus"])  # previous ticks kept, new class ticked
         self.assertEqual(w.selected_names(), ["person", "truck", "bus"])
+        self.assertIsNotNone(app)
+
+
+class TestLabelingPerformance(unittest.TestCase):
+    def test_store_caches_and_deferred_save(self) -> None:
+        import json
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            imgs = [root / f"t{i // 5}" / f"{i}.png" for i in range(20)]
+            st = ProjectStore()
+            st.load_from_folder(root, imgs)
+            # cached keys stay relative to the project folder
+            self.assertEqual(st.image_key(imgs[7]), "t1/7.png")
+            self.assertEqual(st.image_key(imgs[7]), "t1/7.png")
+            # deferred save: edits only schedule, flush writes once
+            scheduled = []
+            st.save_scheduler = lambda: scheduled.append(1)
+            for p in imgs[:3]:
+                st.set_annotations(p, [Annotation(1, "bbox", [(0, 0), (5, 5)])])
+            self.assertEqual(len(scheduled), 3)
+            self.assertFalse((root / "_vtdl_project.json").exists())
+            st.flush()
+            self.assertTrue((root / "_vtdl_project.json").exists())
+            # incremental serializer == plain json of the payload, before and after an edit
+            self.assertEqual(json.loads(st._serialize()), json.loads(json.dumps(st._payload())))
+            st.set_annotations(imgs[1], [Annotation(0, "polygon", [(1, 1), (9, 1), (5, 8)])])
+            self.assertEqual(json.loads(st._serialize()), json.loads(json.dumps(st._payload())))
+            self.assertEqual(st.class_counts(), {1: 2, 0: 1})
+            self.assertIsNone(st.snapshot_copy().save_scheduler)
+
+    def test_canvas_cached_layer_is_pixel_identical(self) -> None:
+        from PySide6.QtGui import QImage
+        from PySide6.QtWidgets import QApplication
+
+        from core.types import ClassConfig
+        from ui.widgets.canvas import LabelingCanvas
+
+        app = QApplication.instance() or QApplication([])
+        rng = np.random.default_rng(3)
+        cv = LabelingCanvas()
+        cv.resize(700, 450)
+        cv.set_task(TaskType.DETECTION)
+        cv.set_classes([ClassConfig(0, "a", "#22C55E"), ClassConfig(1, "b", "#EF4444")])
+        anns = []
+        for i in range(60):
+            x, y = rng.uniform(0, 1500), rng.uniform(0, 800)
+            anns.append(Annotation(i % 2, "bbox", [(x, y), (x + 150, y + 100)], 0.7) if i % 2 else
+                        Annotation(i % 2, "polygon", [(x, y), (x + 90, y + 10), (x + 60, y + 80)]))
+        cv.set_image_bgr(np.full((900, 1600, 3), 110, np.uint8), anns, fit=True)
+        cv.selected_idx = 4
+
+        def grab():
+            img = QImage(cv.size(), QImage.Format.Format_ARGB32_Premultiplied)
+            cv.render(img)
+            return img
+
+        idle = grab()
+        for mode in ("move_shape", "drag_vertex", "draw_bbox"):
+            cv._mode = mode
+            grab()
+            self.assertTrue(grab() == idle, mode)
+        cv._mode = "idle"
         self.assertIsNotNone(app)
 
 

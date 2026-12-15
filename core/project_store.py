@@ -43,22 +43,37 @@ class ProjectStore:
         # False = keep everything in memory only (e.g. Auto-Label previews must not overwrite
         # an existing project file in the source folder until the user sends them to the editor)
         self.autosave: bool = True
+        # Optional UI hook: when set, edits only mark the project dirty and call this (e.g. restart
+        # a short timer that calls flush()), so dragging boxes never waits for a full JSON write.
+        self.save_scheduler: Optional[Callable[[], None]] = None
+        # Performance caches (rebuilt lazily, never persisted)
+        self._key_cache: Dict[Tuple[str, str], str] = {}
+        self._json_cache: Dict[str, Tuple[list, str]] = {}  # key -> (annotation list object, its JSON)
 
     def __getstate__(self) -> dict:
         # UI callbacks (bound Qt methods) must not be deep-copied with the store
         state = self.__dict__.copy()
         state["on_save_error"] = None
+        state["save_scheduler"] = None
         return state
 
     # --- Key helpers ---
     def image_key(self, img_path: str | Path) -> str:
+        # Path.resolve() hits the file system (~0.4 ms on Windows); with thousands of images and a
+        # lookup on every edit / list refresh this dominated the UI, so keys are cached.
+        cache_key = (str(img_path), str(self.root_dir))
+        cached = self._key_cache.get(cache_key)
+        if cached is not None:
+            return cached
         p = Path(img_path).resolve()
+        key = str(p)
         if self.root_dir is not None:
             try:
-                return p.relative_to(self.root_dir.resolve()).as_posix()
+                key = p.relative_to(self.root_dir.resolve()).as_posix()
             except ValueError:
                 pass
-        return str(p)
+        self._key_cache[cache_key] = key
+        return key
 
     # --- Class management ---
     def get_class(self, class_id: int) -> Optional[ClassConfig]:
@@ -136,10 +151,15 @@ class ProjectStore:
         return cfg
 
     def count_annotations_for_class(self, class_id: int) -> int:
-        total = 0
+        return self.class_counts().get(class_id, 0)
+
+    def class_counts(self) -> Dict[int, int]:
+        """Annotation count per class in a single pass (cheap enough to call after every edit)."""
+        counts: Dict[int, int] = {}
         for ann_list in self.annotations.values():
-            total += sum(1 for a in ann_list if a.class_id == class_id)
-        return total
+            for a in ann_list:
+                counts[a.class_id] = counts.get(a.class_id, 0) + 1
+        return counts
 
     def delete_class(self, class_id: int, remove_annotations: bool = True) -> None:
         self.classes = [c for c in self.classes if c.class_id != class_id]
@@ -173,7 +193,7 @@ class ProjectStore:
                 stack.pop(0)
             self._redo_stacks[key] = []
         self.annotations[key] = [a.clone() for a in anns]
-        self.save()
+        self._changed()
 
     def can_undo(self, img_path: str | Path) -> bool:
         key = self.image_key(img_path)
@@ -192,7 +212,7 @@ class ProjectStore:
         self._redo_stacks.setdefault(key, []).append(current)
         restored = undo_stack.pop()
         self.annotations[key] = [a.clone() for a in restored]
-        self.save()
+        self._changed()
         return self.get_annotations(img_path)
 
     def redo(self, img_path: str | Path) -> Optional[List[Annotation]]:
@@ -204,7 +224,7 @@ class ProjectStore:
         self._undo_stacks.setdefault(key, []).append(current)
         restored = redo_stack.pop()
         self.annotations[key] = [a.clone() for a in restored]
-        self.save()
+        self._changed()
         return self.get_annotations(img_path)
 
     def clear_history(self) -> None:
@@ -233,6 +253,22 @@ class ProjectStore:
             return None
         return self.root_dir / PROJECT_FILENAME
 
+    def _changed(self) -> None:
+        if self.save_scheduler is not None and self._batch_depth == 0:
+            self._dirty = True
+            try:
+                self.save_scheduler()
+                return
+            except Exception:
+                pass
+        self.save()
+
+    def flush(self) -> bool:
+        """Write pending changes now (call before switching project, exporting or closing)."""
+        if self._dirty:
+            return self.save()
+        return True
+
     @contextmanager
     def batch(self) -> Iterator["ProjectStore"]:
         """Group many edits into a single save (e.g. Auto-Label over thousands of images)."""
@@ -256,6 +292,32 @@ class ProjectStore:
             },
         }
 
+    def _serialize(self) -> str:
+        """
+        Same JSON as json.dumps(_payload()), but each image's annotations are serialized only when
+        its list changed. Every edit replaces the list object, and the cache keeps a reference to
+        the list it serialized, so an identity check is a safe "unchanged" test.
+        """
+        parts = []
+        fresh: Dict[str, Tuple[list, str]] = {}
+        for k, v in self.annotations.items():
+            if not v:
+                continue
+            cached = self._json_cache.get(k)
+            if cached is not None and cached[0] is v:
+                frag = cached[1]
+            else:
+                frag = json.dumps([a.to_dict() for a in v], ensure_ascii=False, separators=(",", ":"))
+            fresh[k] = (v, frag)
+            parts.append(json.dumps(k, ensure_ascii=False) + ":" + frag)
+        self._json_cache = fresh
+        head = json.dumps(
+            {"version": 2, "task": self.task.value, "classes": [c.to_dict() for c in self.classes]},
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        return head[:-1] + ',"annotations":{' + ",".join(parts) + "}}"
+
     def save(self) -> bool:
         """
         Atomically persist the project: write a temp file, keep the previous version as
@@ -270,7 +332,7 @@ class ProjectStore:
             return True
         tmp = p.with_name(p.name + ".tmp")
         try:
-            data = json.dumps(self._payload(), ensure_ascii=False, separators=(",", ":"))
+            data = self._serialize()
             with open(tmp, "w", encoding="utf-8") as f:
                 f.write(data)
                 f.flush()

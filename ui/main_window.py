@@ -154,6 +154,7 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event: QCloseEvent) -> None:
         running = self._running_workers()
         if not running:
+            self.label_tab.flush_project()
             self.label_tab.store.save()
             self._save_settings()
             event.accept()
