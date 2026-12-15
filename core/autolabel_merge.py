@@ -10,8 +10,10 @@ Apply Auto-Label predictions to a project without destroying existing work.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Collection, Dict, List, Optional, Tuple
+import json
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Collection, Dict, List, Optional, Set, Tuple
 
 from .project_store import ProjectStore
 from .types import Annotation
@@ -20,13 +22,17 @@ MERGE_MODES: List[Tuple[str, str]] = [
     ("unlabeled_only", "Chỉ ảnh chưa có nhãn"),
     ("append", "Thêm vào nhãn cũ"),
     ("replace", "Thay lớp đã chọn"),
+    ("fresh", "Bỏ nhãn cũ, chỉ dùng kết quả mới"),
 ]
 MERGE_MODES_HELP = (
     "Cách xử lý ảnh đã có nhãn:\n"
     "• Chỉ ảnh chưa có nhãn: ảnh đã gán giữ nguyên (an toàn nhất)\n"
     "• Thêm vào nhãn cũ: giữ nhãn vẽ tay, thêm dự đoán mới, bỏ nhãn trùng\n"
-    "• Thay lớp đã chọn: chỉ thay nhãn của các lớp đã chọn, lớp khác giữ nguyên"
+    "• Thay lớp đã chọn: chỉ thay nhãn của các lớp đã chọn, lớp khác giữ nguyên\n"
+    "• Bỏ nhãn cũ: không dùng nhãn / lớp có sẵn trong thư mục — chỉ có lớp đã chọn và nhãn mới\n"
+    "  (khi chuyển sang Tab Gán nhãn, dự án cũ được thay; bản cũ giữ ở .bak)"
 )
+FRESH_MODE = "fresh"
 DUPLICATE_IOU = 0.7
 
 
@@ -37,6 +43,8 @@ class AutoLabelApplyStats:
     labels_added: int = 0
     labels_removed: int = 0
     duplicates_skipped: int = 0
+    changed_keys: Set[str] = field(default_factory=set)  # store.image_key of images that got new labels
+    skipped_keys: Set[str] = field(default_factory=set)  # images left untouched because already labeled
 
     def summary(self) -> str:
         parts = [f"{self.images_changed} ảnh được cập nhật", f"+{self.labels_added} nhãn"]
@@ -116,14 +124,17 @@ def apply_autolabel(
             old = store.get_annotations(img_key)
             image_level = any(a.shape_type == "image" for a in old + new)
 
-            if mode == "unlabeled_only":
+            key = store.image_key(img_key)
+            if mode in ("unlabeled_only", FRESH_MODE):
                 if old:
                     stats.images_skipped_labeled += 1
+                    stats.skipped_keys.add(key)
                     continue
                 merged, removed = new, 0
             elif mode == "append":
                 if image_level and any(a.shape_type == "image" for a in old):
                     stats.images_skipped_labeled += 1  # one class per image: keep the manual one
+                    stats.skipped_keys.add(key)
                     continue
                 kept_new = []
                 for a in new:
@@ -142,6 +153,22 @@ def apply_autolabel(
                 continue
             store.set_annotations(img_key, merged, record_undo=record_undo)
             stats.images_changed += 1
+            stats.changed_keys.add(key)
             stats.labels_added += len(new)
             stats.labels_removed += removed
     return stats
+
+
+def existing_project_summary(folder: str | Path) -> Optional[Tuple[int, int]]:
+    """(labeled images, classes) of the project file already in an image folder, or None."""
+    from .project_store import PROJECT_FILENAME
+
+    p = Path(folder) / PROJECT_FILENAME
+    if not p.is_file():
+        return None
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    labeled = sum(1 for v in (data.get("annotations") or {}).values() if v)
+    return labeled, len(data.get("classes") or [])

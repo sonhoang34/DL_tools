@@ -52,7 +52,9 @@ Hoặc nhấp đúp vào `run.bat`.
 - **Ảnh đã có nhãn**:
   - *Chỉ ảnh chưa có nhãn* (mặc định): ảnh đã gán giữ nguyên.
   - *Thêm vào nhãn cũ*: giữ nhãn vẽ tay, thêm dự đoán mới, bỏ nhãn trùng.
-  - *Thay thế nhãn của các lớp đã chọn*: lớp khác giữ nguyên.
+  - *Thay lớp đã chọn*: lớp khác giữ nguyên.
+  - *Bỏ nhãn cũ, chỉ dùng kết quả mới*: không dùng nhãn/lớp có sẵn trong thư mục — chỉ có các lớp đã tick (bản cũ giữ ở `.bak` khi chuyển sang Tab Gán nhãn).
+- Khi thư mục ảnh đã có nhãn, app cảnh báo ngay dưới ô thư mục; danh sách kết quả ghi rõ ảnh nào **nhãn mới**, ảnh nào **giữ nhãn cũ**.
 
 ## Thư mục kết quả (`runs/`)
 

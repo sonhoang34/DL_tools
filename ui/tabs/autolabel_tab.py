@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QComboBox,
     QDoubleSpinBox,
@@ -26,7 +27,7 @@ from PySide6.QtWidgets import (
 
 from core.augmentation import AugmentConfig
 from core.autolabel_engine import AutoLabelWorker, read_model_info
-from core.autolabel_merge import MERGE_MODES, MERGE_MODES_HELP, apply_autolabel
+from core.autolabel_merge import FRESH_MODE, MERGE_MODES, MERGE_MODES_HELP, apply_autolabel, existing_project_summary
 from core.dataset_io import ExportSummary, export_dataset
 from core.io_utils import collect_images, imread_unicode
 from core.project_store import ProjectStore
@@ -60,6 +61,8 @@ class AutoLabelTab(QWidget):
         self._worker: Optional[AutoLabelWorker] = None
         self._row_to_idx: List[int] = []
         self._has_result = False
+        self._changed_keys: set = set()
+        self._skipped_keys: set = set()
         self._build_ui()
         self._refresh_backends()
 
@@ -206,6 +209,15 @@ class AutoLabelTab(QWidget):
         grid.addWidget(self.cmb_merge, 2, 5)
         grid.addLayout(run_col, 2, 6, 1, 2)
 
+        # Row 3 — warn when the folder already has labels (they show in the preview unless discarded)
+        self.folder_info_lbl = QLabel("")
+        self.folder_info_lbl.setWordWrap(True)
+        self.folder_info_lbl.setStyleSheet(_INFO_WARN)
+        self.folder_info_lbl.setVisible(False)
+        grid.addWidget(self.folder_info_lbl, 3, 1, 1, 7)
+        self.folder_edit.textChanged.connect(self._update_folder_info)
+        self.cmb_merge.currentIndexChanged.connect(self._update_folder_info)
+
         for col in (1, 3, 5, 7):
             grid.setColumnStretch(col, 1)
 
@@ -264,6 +276,11 @@ class AutoLabelTab(QWidget):
         self.img_list = QListWidget()
         self.img_list.currentRowChanged.connect(self._on_select_image)
         lay.addWidget(self.img_list, 1)
+        legend = QLabel("✓ nhãn mới   <span style='color:#D29922'>• giữ nhãn cũ</span>   "
+                        "<span style='color:#6E7681'>○ không phát hiện</span>")
+        legend.setTextFormat(Qt.TextFormat.RichText)
+        legend.setStyleSheet("color: #9FB0C3; font-size: 11px;")
+        lay.addWidget(legend)
 
         self.btn_send_edit = QPushButton("✏  Sang Tab Gán nhãn để sửa")
         self.btn_send_edit.setProperty("accent", "warning")
@@ -357,6 +374,22 @@ class AutoLabelTab(QWidget):
         if d:
             self.folder_edit.setText(d)
 
+    def _update_folder_info(self, *_args) -> None:
+        folder = self.folder_edit.text().strip()
+        info = existing_project_summary(folder) if folder and Path(folder).is_dir() else None
+        if not info or info[0] == 0:
+            self.folder_info_lbl.setVisible(False)
+            return
+        labeled, n_cls = info
+        if self.cmb_merge.currentData() == FRESH_MODE:
+            text = (f"Thư mục đã có nhãn ({labeled} ảnh, {n_cls} lớp) — chế độ hiện tại BỎ QUA nhãn cũ: "
+                    "kết quả chỉ gồm các lớp đã chọn.")
+        else:
+            text = (f"⚠ Thư mục đã có nhãn: {labeled} ảnh, {n_cls} lớp. Nhãn cũ (kể cả lớp không tick) sẽ được giữ và hiện "
+                    "trong kết quả. Muốn chỉ có lớp đã chọn → chọn 'Bỏ nhãn cũ, chỉ dùng kết quả mới'.")
+        self.folder_info_lbl.setText(text)
+        self.folder_info_lbl.setVisible(True)
+
     # ------------------------------------------------------------------ run
     def _run_autolabel(self) -> None:
         folder = self.folder_edit.text().strip()
@@ -383,7 +416,13 @@ class AutoLabelTab(QWidget):
         # Start from the labels already in this folder (read-only) so the merge mode can protect them
         self.store = ProjectStore()
         self.store.autosave = False  # preview only: never overwrite a project file already in this folder
-        had_project = self.store.load_from_folder(folder, imgs, default_task=task, quarantine_corrupt=False)
+        fresh = self.cmb_merge.currentData() == FRESH_MODE
+        had_project = False
+        if fresh:
+            self.store.root_dir = Path(folder).resolve()
+            self.store.image_paths = list(imgs)
+        else:
+            had_project = self.store.load_from_folder(folder, imgs, default_task=task, quarantine_corrupt=False)
         if not had_project:
             self.store.classes = []
             self.store.annotations = {}
@@ -438,6 +477,8 @@ class AutoLabelTab(QWidget):
             record_undo=False,
         )
         msg = f"{msg}\nGhép vào dự án: {stats.summary()}."
+        self._changed_keys = stats.changed_keys
+        self._skipped_keys = stats.skipped_keys
 
         self.canvas.set_task(detected_task)
         self.canvas.set_classes(self.store.classes)
@@ -484,10 +525,19 @@ class AutoLabelTab(QWidget):
             cnt = len(self.store.get_annotations(p))
             if (mode == "labeled" and not cnt) or (mode == "unlabeled" and cnt):
                 continue
-            item = QListWidgetItem(f"{'✓' if cnt else '○'}  {self._display_name(p)}   ({cnt})")
+            key = self.store.image_key(p)
+            if key in self._skipped_keys:
+                mark, note, color = "•", "giữ nhãn cũ", QColor("#D29922")
+            elif key in self._changed_keys:
+                mark, note, color = "✓", "mới", None
+            elif cnt:
+                mark, note, color = "•", "nhãn cũ", QColor("#D29922")
+            else:
+                mark, note, color = "○", "", QColor("#6E7681")
+            item = QListWidgetItem(f"{mark}  {self._display_name(p)}   ({cnt}{', ' + note if note else ''})")
             item.setToolTip(str(p))
-            if not cnt:
-                item.setForeground(Qt.GlobalColor.gray)
+            if color is not None:
+                item.setForeground(color)
             self.img_list.addItem(item)
             self._row_to_idx.append(idx)
         self.img_list.blockSignals(False)
@@ -514,7 +564,17 @@ class AutoLabelTab(QWidget):
     # ------------------------------------------------------------------ outputs
     def _send_to_label_tab(self) -> None:
         proj_file = self.store.project_file_path()
-        if proj_file is not None and proj_file.is_file():
+        if proj_file is not None and proj_file.is_file() and self.cmb_merge.currentData() == FRESH_MODE:
+            ans = QMessageBox.question(
+                self,
+                "Thay dự án gán nhãn cũ",
+                f"Thư mục ảnh đã có file dự án '{proj_file.name}'.\n"
+                "Bạn đang dùng chế độ 'Bỏ nhãn cũ': chuyển sang Tab Gán nhãn sẽ THAY toàn bộ nhãn và lớp cũ "
+                f"bằng kết quả mới (bản cũ được giữ ở '{proj_file.name}.bak').\n\nTiếp tục?",
+            )
+            if ans != QMessageBox.StandardButton.Yes:
+                return
+        elif proj_file is not None and proj_file.is_file():
             ans = QMessageBox.question(
                 self,
                 "Thư mục đã có dự án gán nhãn",

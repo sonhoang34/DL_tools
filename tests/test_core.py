@@ -1063,6 +1063,41 @@ class TestAutoLabelClasses(unittest.TestCase):
         self.assertTrue(anns)
         self.assertTrue(all(names[a.class_id] == "bus" for a in anns))
 
+    def test_fresh_mode_ignores_existing_project(self) -> None:
+        from core.autolabel_merge import apply_autolabel, existing_project_summary
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            imgs = [root / "a.png", root / "b.png"]
+            for p in imgs:
+                imwrite_unicode(p, _make_dummy_image(64, 64))
+            old = ProjectStore()
+            old.load_from_folder(root, imgs, default_task=TaskType.DETECTION)
+            old.classes = []
+            car = old.add_class("car").class_id
+            old.add_class("dog")
+            old.set_annotations(imgs[0], [Annotation(car, "bbox", [(1, 1), (9, 9)])], record_undo=False)
+            self.assertEqual(existing_project_summary(root), (1, 2))
+
+            preds = {str(p.resolve()): [Annotation(0, "bbox", [(10, 10), (30, 30)], 0.9)] for p in imgs}
+            # default mode keeps the old project: old classes + old labels stay -> the reported confusion
+            kept = ProjectStore()
+            kept.autosave = False
+            kept.load_from_folder(root, imgs, quarantine_corrupt=False)
+            st = apply_autolabel(kept, preds, ["person", "car"], "unlabeled_only", ["person"])
+            self.assertEqual(sorted(c.name for c in kept.classes), ["car", "dog", "person"])
+            self.assertEqual(st.skipped_keys, {kept.image_key(imgs[0])})
+            self.assertEqual(st.changed_keys, {kept.image_key(imgs[1])})
+            # fresh mode: start from an empty store -> only the selected class and new labels
+            fresh = ProjectStore()
+            fresh.autosave = False
+            fresh.root_dir = root
+            fresh.image_paths = imgs
+            fresh.classes = []
+            st = apply_autolabel(fresh, preds, ["person", "car"], "fresh", ["person"])
+            self.assertEqual([c.name for c in fresh.classes], ["person"])
+            self.assertEqual(st.images_changed, 2)
+
     def test_class_filter_widget(self) -> None:
         from PySide6.QtWidgets import QApplication
 
