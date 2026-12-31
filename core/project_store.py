@@ -6,7 +6,7 @@ import os
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Callable, Dict, Iterator, List, Optional, Tuple
+from typing import Callable, Dict, Iterator, List, Optional, Set, Tuple
 
 from .types import Annotation, ClassConfig, DEFAULT_PALETTE, TaskType
 
@@ -30,6 +30,9 @@ class ProjectStore:
         ]
         # Keyed by normalized relative/absolute string key
         self.annotations: Dict[str, List[Annotation]] = {}
+        # Images the user reviewed and marked as containing no object ("ảnh trống"). They are not
+        # "unlabeled": training uses them as negatives so the model learns what NOT to detect.
+        self.background: Set[str] = set()
         # Per-image Undo / Redo stacks of List[Annotation]
         self._undo_stacks: Dict[str, List[List[Annotation]]] = {}
         self._redo_stacks: Dict[str, List[List[Annotation]]] = {}
@@ -193,6 +196,8 @@ class ProjectStore:
                 stack.pop(0)
             self._redo_stacks[key] = []
         self.annotations[key] = [a.clone() for a in anns]
+        if anns:
+            self.background.discard(key)
         self._changed()
 
     def can_undo(self, img_path: str | Path) -> bool:
@@ -212,6 +217,8 @@ class ProjectStore:
         self._redo_stacks.setdefault(key, []).append(current)
         restored = undo_stack.pop()
         self.annotations[key] = [a.clone() for a in restored]
+        if restored:
+            self.background.discard(key)
         self._changed()
         return self.get_annotations(img_path)
 
@@ -224,12 +231,33 @@ class ProjectStore:
         self._undo_stacks.setdefault(key, []).append(current)
         restored = redo_stack.pop()
         self.annotations[key] = [a.clone() for a in restored]
+        if restored:
+            self.background.discard(key)
         self._changed()
         return self.get_annotations(img_path)
 
     def clear_history(self) -> None:
         self._undo_stacks.clear()
         self._redo_stacks.clear()
+
+    def is_background(self, img_path: str | Path) -> bool:
+        return self.image_key(img_path) in self.background
+
+    def set_background(self, img_path: str | Path, flag: bool = True, record_undo: bool = True) -> None:
+        """Mark / unmark an image as reviewed-and-empty. Marking removes its annotations."""
+        key = self.image_key(img_path)
+        if flag:
+            if self.annotations.get(key):
+                self.set_annotations(img_path, [], record_undo=record_undo)
+            self.background.add(key)
+        else:
+            self.background.discard(key)
+        self._changed()
+
+    def is_reviewed(self, img_path: str | Path) -> bool:
+        """Labeled, or explicitly marked as containing no object."""
+        key = self.image_key(img_path)
+        return bool(self.annotations.get(key)) or key in self.background
 
     def is_labeled(self, img_path: str | Path) -> bool:
         key = self.image_key(img_path)
@@ -285,6 +313,7 @@ class ProjectStore:
             "version": 2,
             "task": self.task.value,
             "classes": [c.to_dict() for c in self.classes],
+            "background": sorted(self.background),
             "annotations": {
                 k: [a.to_dict() for a in v]
                 for k, v in self.annotations.items()
@@ -312,7 +341,8 @@ class ProjectStore:
             parts.append(json.dumps(k, ensure_ascii=False) + ":" + frag)
         self._json_cache = fresh
         head = json.dumps(
-            {"version": 2, "task": self.task.value, "classes": [c.to_dict() for c in self.classes]},
+            {"version": 2, "task": self.task.value, "classes": [c.to_dict() for c in self.classes],
+             "background": sorted(self.background)},
             ensure_ascii=False,
             separators=(",", ":"),
         )
@@ -392,12 +422,14 @@ class ProjectStore:
                         k: [Annotation.from_dict(a) for a in v]
                         for k, v in data.get("annotations", {}).items()
                     }
+                    background = {str(k) for k in data.get("background", []) or []}
                 except Exception:
                     continue
                 self.task = task
                 if loaded_classes:
                     self.classes = loaded_classes
                 self.annotations = annotations
+                self.background = background
                 if cand == bak:
                     self.last_load_warning = (
                         f"File dự án '{p.name}' bị hỏng hoặc thiếu — đã khôi phục từ bản sao lưu '{bak.name}'."
@@ -418,6 +450,7 @@ class ProjectStore:
         if default_task is not None:
             self.task = default_task
         self.annotations = {}
+        self.background = set()
         return False
 
     def snapshot_copy(self) -> "ProjectStore":

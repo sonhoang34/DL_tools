@@ -52,6 +52,8 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self.anomaly_tab, "5. Anomaly Detection")
         self.tabs.addTab(self.autolabel_tab, "6. Auto Label hàng loạt")
         self.tabs.setCurrentWidget(self.label_tab)
+        # Auto Label (few-shot) reads the examples from disk: flush pending edits on every tab switch
+        self.tabs.currentChanged.connect(lambda _i: self.label_tab.flush_project())
 
         layout.addWidget(self.tabs)
         self.setCentralWidget(central)
@@ -105,6 +107,7 @@ class MainWindow(QMainWindow):
         self.train_tab.model_trained.connect(self._on_model_trained)
         self.anomaly_tab.model_trained.connect(self._on_anomaly_trained)
         self.autolabel_tab.send_to_label_tab.connect(self._on_send_autolabel_to_editor)
+        self.label_tab.fewshot_model_ready.connect(self._on_fewshot_model_ready)
 
     def _on_open_preprocessed_in_label_tab(self, folder: str) -> None:
         self.label_tab.open_folder_path(folder)
@@ -120,6 +123,10 @@ class MainWindow(QMainWindow):
 
     def _on_anomaly_trained(self, task: TaskType, model_path: str, _unused: str) -> None:
         self.eval_tab.set_model_and_dataset(task, model_path, "")
+
+    def _on_fewshot_model_ready(self, task: TaskType, model_path: str, folder: str) -> None:
+        self.autolabel_tab.use_fewshot_model(task, model_path, folder)
+        self.tabs.setCurrentWidget(self.autolabel_tab)
 
     def _on_send_autolabel_to_editor(self, store: ProjectStore, msg: str) -> None:
         self.label_tab.load_external_store(store, msg)

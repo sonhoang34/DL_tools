@@ -1040,6 +1040,36 @@ class TestAutoLabelClasses(unittest.TestCase):
             apply_autolabel(st, cls_preds, ["OK", "NG"], "unlabeled_only", ["OK"])
             self.assertFalse(st.is_labeled(root / "0.png"))
 
+    def test_one_label_per_object(self) -> None:
+        from core.autolabel_merge import apply_autolabel, suppress_overlaps
+
+        # same capsule predicted as pill_2 (0.86) and pill_4 (0.01) + a duplicate pill_4 box
+        anns = [Annotation(1, "bbox", [(10, 10), (60, 40)], 0.86),
+                Annotation(3, "bbox", [(12, 11), (61, 42)], 0.01),
+                Annotation(3, "bbox", [(11, 9), (59, 41)], 0.02),
+                Annotation(3, "bbox", [(100, 100), (150, 130)], 0.03)]
+        kept, n = suppress_overlaps(anns)
+        self.assertEqual(n, 2)
+        self.assertEqual(sorted((a.class_id, a.confidence) for a in kept), [(1, 0.86), (3, 0.03)])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            imgs = [root / "a.png"]
+            preds = {str(imgs[0].resolve()): anns}
+            names = ["pill_1", "pill_2", "pill_3", "pill_4"]
+            for one, expected in ((False, 4), (True, 2)):
+                st = self._store(root, 1)
+                stats = apply_autolabel(st, preds, names, "unlabeled_only", None, record_undo=False, one_label_per_object=one)
+                self.assertEqual(len(st.get_annotations(imgs[0])), expected)
+            # append: a new box (any class) on top of an existing manual label is not added
+            st = self._store(root, 1)
+            manual = st.add_class("pill").class_id
+            st.set_annotations(imgs[0], [Annotation(manual, "bbox", [(10, 10), (60, 40)])], record_undo=False)
+            stats = apply_autolabel(st, preds, names, "append", None, record_undo=False)
+            got = st.get_annotations(imgs[0])
+            self.assertEqual(len(got), 2)  # manual 'pill' + the separate pill_4 at (100,100)
+            self.assertEqual(stats.duplicates_skipped, 1)
+
     def test_model_class_names_and_worker_filter(self) -> None:
         import ultralytics
 
@@ -1176,6 +1206,216 @@ class TestLabelingPerformance(unittest.TestCase):
             grab()
             self.assertTrue(grab() == idle, mode)
         cv._mode = "idle"
+        self.assertIsNotNone(app)
+
+
+class TestYoloeFewShot(unittest.TestCase):
+    def test_reference_collection_from_project(self) -> None:
+        from core.fewshot_yoloe import collect_references, example_counts
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            imgs = [root / f"{i}.png" for i in range(4)]
+            st = ProjectStore()
+            st.autosave = False
+            st.load_from_folder(root, imgs)
+            st.classes = []
+            crack = st.add_class("vết nứt").class_id
+            dent = st.add_class("lõm").class_id
+            st.add_class("bụi")  # no example at all
+            st.set_annotations(imgs[0], [Annotation(crack, "bbox", [(1, 1), (20, 20)]),
+                                         Annotation(dent, "polygon", [(30, 30), (60, 30), (45, 60)])], record_undo=False)
+            st.set_annotations(imgs[2], [Annotation(crack, "bbox", [(5, 5), (40, 40)])], record_undo=False)
+            boxes, images = example_counts(st)
+            self.assertEqual(boxes, {"vết nứt": 2, "lõm": 1})
+            self.assertEqual(images, {"vết nứt": 2, "lõm": 1})
+            ref = collect_references(st, ["vết nứt", "lõm"])
+            self.assertEqual(len(ref.images), 2)
+            first = ref.images[0]
+            self.assertEqual(first.class_idx.tolist(), [0, 1])
+            self.assertEqual(first.boxes[1].tolist(), [30.0, 30.0, 60.0, 60.0])  # polygon -> its box
+            only_dent = collect_references(st, ["lõm"])
+            self.assertEqual([r.path.name for r in only_dent.images], ["0.png"])
+
+    def test_yoloe_prototypes_label_other_images(self) -> None:
+        import ultralytics
+
+        from core.fewshot_yoloe import FewShotAutoLabelWorker, ReferenceImage, ReferenceSet, list_yoloe_models
+
+        models = list_yoloe_models()
+        if not models:
+            self.skipTest("no yoloe-*.pt in models/")
+        assets = Path(ultralytics.__file__).parent / "assets"
+        bus, zid = assets / "bus.jpg", assets / "zidane.jpg"
+        # Two person boxes on bus.jpg as the only examples (pixel coords from the image)
+        boxes = np.array([[48, 398, 245, 902], [221, 405, 345, 857]], dtype=np.float32)
+        ref = ReferenceSet(["người"], [ReferenceImage(bus, boxes, np.array([0, 0]))], {"người": 2}, {"người": 1})
+        for task, shape in ((TaskType.DETECTION, "bbox"), (TaskType.SEGMENTATION, "polygon")):
+            out = []
+            w = FewShotAutoLabelWorker(models[0][0], [zid], ref, task, conf=0.25, device="cpu")
+            w.finished_signal.connect(lambda ok, msg, preds, names, t: out.append((ok, msg, preds, names)))
+            w.run()
+            ok, msg, preds, names = out[0]
+            self.assertTrue(ok, msg)
+            self.assertEqual(names, ["người"])
+            anns = list(preds.values())[0]
+            self.assertGreaterEqual(len(anns), 2)  # both players found on an unseen image
+            self.assertTrue(all(a.shape_type == shape for a in anns))
+        bad = []
+        w = FewShotAutoLabelWorker(models[0][0], [zid], ref, TaskType.CLASSIFICATION, device="cpu")
+        w.finished_signal.connect(lambda ok, msg, *_: bad.append(ok))
+        w.run()
+        self.assertEqual(bad, [False])
+
+
+class TestFewShotTraining(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self._old_runs = os.environ.get("VTDL_RUNS_DIR")
+        os.environ["VTDL_RUNS_DIR"] = str(self.root / "runs")
+
+    def tearDown(self) -> None:
+        if self._old_runs is None:
+            os.environ.pop("VTDL_RUNS_DIR", None)
+        else:
+            os.environ["VTDL_RUNS_DIR"] = self._old_runs
+        self._tmp.cleanup()
+
+    def test_background_images(self) -> None:
+        d = self.root / "imgs"
+        imgs = [d / f"{i}.png" for i in range(3)]
+        for p in imgs:
+            imwrite_unicode(p, _make_dummy_image(64, 64))
+        st = ProjectStore()
+        st.load_from_folder(d, imgs, default_task=TaskType.DETECTION)
+        st.set_annotations(imgs[0], [Annotation(0, "bbox", [(1, 1), (20, 20)])])
+        st.set_annotations(imgs[1], [Annotation(0, "bbox", [(2, 2), (30, 30)])])
+        st.set_background(imgs[1], True)  # marking removes its labels (undoable)
+        self.assertTrue(st.is_background(imgs[1]))
+        self.assertFalse(st.is_labeled(imgs[1]))
+        self.assertTrue(st.is_reviewed(imgs[1]))
+        self.assertFalse(st.is_reviewed(imgs[2]))
+        st.undo(imgs[1])  # labels back -> no longer "empty"
+        self.assertFalse(st.is_background(imgs[1]))
+        st.set_background(imgs[2], True)
+        st.save()
+        st2 = ProjectStore()
+        st2.load_from_folder(d, imgs)
+        self.assertTrue(st2.is_background(imgs[2]))
+        out = export_dataset(st2, ExportOptions(self.root / "ds", "yolo", 1.0, 0.0, 0.0))
+        self.assertEqual(out.train_count, 3)  # 2 labeled + 1 background
+        empty_labels = [f for f in (self.root / "ds" / "labels" / "train").glob("*.txt") if not f.read_text().strip()]
+        self.assertEqual(len(empty_labels), 1)
+
+    def test_plan_and_prototype_classifier(self) -> None:
+        from core.autolabel_engine import AutoLabelWorker
+        from core.eval_engine import EvalWorker
+        from core.fewshot_train import FewShotTrainWorker, analyse_project, list_fewshot_models, read_fewshot_meta
+
+        d = self.root / "cls"
+        colors = {"đỏ": (40, 40, 220), "xanh": (60, 200, 60), "lam": (220, 80, 40)}
+        rng = np.random.default_rng(0)
+        imgs, labels = [], []
+        for name, col in colors.items():
+            for i in range(6):
+                img = np.clip(np.full((80, 80, 3), col, np.float32) + rng.normal(0, 18, (80, 80, 3)), 0, 255).astype(np.uint8)
+                p = d / f"{name}_{i}.png"
+                imwrite_unicode(p, img)
+                imgs.append(p)
+                labels.append(name)
+        st = ProjectStore()
+        st.autosave = False
+        st.load_from_folder(d, imgs, default_task=TaskType.CLASSIFICATION)
+        st.classes = []
+        ids = {n: st.add_class(n).class_id for n in colors}
+        self.assertFalse(analyse_project(st).ok)  # nothing labeled yet
+        shots = [(p, n) for p, n in zip(imgs, labels) if int(p.stem.split("_")[1]) < 3]  # 3 shots per class
+        for p, n in shots:
+            st.set_annotations(p, [Annotation(ids[n], "image", [])], record_undo=False)
+        plan = analyse_project(st)
+        self.assertTrue(plan.ok)
+        self.assertTrue(any("nên ≥" in w for w in plan.warnings))
+
+        res = []
+        w = FewShotTrainWorker(st.snapshot_copy(), "màu", device="cpu")
+        w.finished_signal.connect(lambda ok, msg, path, meta: res.append((ok, msg, path, meta)))
+        w.run()
+        ok, msg, path, meta = res[0]
+        self.assertTrue(ok, msg)
+        self.assertTrue(path.endswith(".fscls.npz"))
+        self.assertEqual(read_fewshot_meta(path)["classes"], list(colors))
+        self.assertEqual([p for p, _, _ in list_fewshot_models(TaskType.CLASSIFICATION)], [path])
+
+        unseen = [(p, n) for p, n in zip(imgs, labels) if int(p.stem.split("_")[1]) >= 3]
+        al = []
+        aw = AutoLabelWorker(path, [p for p, _ in unseen], TaskType.CLASSIFICATION, conf=0.05, device="cpu")
+        aw.finished_signal.connect(lambda ok, msg, preds, names, t: al.append((ok, preds, names)))
+        aw.run()
+        ok, preds, names = al[0]
+        self.assertTrue(ok)
+        correct = sum(1 for p, n in unseen if preds[str(p.resolve())] and names[preds[str(p.resolve())][0].class_id] == n)
+        self.assertEqual(correct, len(unseen))
+
+        for split, items in (("test", unseen),):
+            for p, n in items:
+                imwrite_unicode(self.root / "testset" / split / n / p.name, imread_unicode(p))
+        ev = []
+        ew = EvalWorker(TaskType.CLASSIFICATION, path, str(self.root / "testset"), device="cpu")
+        ew.finished_signal.connect(lambda ok, msg, r: ev.append((ok, r)))
+        ew.run()
+        self.assertTrue(ev[0][0])
+        self.assertAlmostEqual(ev[0][1].metrics["Top-1 Accuracy"], 1.0)
+
+    def test_yolo_fewshot_finetune_smoke(self) -> None:
+        from core.fewshot_train import FewShotTrainWorker, fewshot_yolo_settings, list_fewshot_models
+
+        if not (ROOT / "models" / "yolo11n.pt").is_file():
+            self.skipTest("yolo11n.pt not available offline")
+        epochs, batch, extra = fewshot_yolo_settings(TaskType.SEGMENTATION, 10)
+        self.assertEqual((epochs, extra["freeze"], extra["copy_paste"]), (240, 10, 0.3))
+        d = self.root / "det"
+        imgs = []
+        st = ProjectStore()
+        st.autosave = False
+        st.load_from_folder(d, [], default_task=TaskType.DETECTION)
+        st.classes = []
+        cid = st.add_class("hộp").class_id
+        rng = np.random.default_rng(2)
+        for i in range(5):
+            img = np.full((160, 160, 3), 90, np.uint8)
+            x, y = int(rng.integers(10, 90)), int(rng.integers(10, 90))
+            img[y : y + 50, x : x + 50] = (30, 200, 240)
+            p = d / f"{i}.png"
+            imwrite_unicode(p, img)
+            imgs.append(p)
+            st.image_paths.append(p)
+            st.set_annotations(p, [Annotation(cid, "bbox", [(x, y), (x + 50, y + 50)])], record_undo=False)
+        res = []
+        w = FewShotTrainWorker(st.snapshot_copy(), "hop", device="cpu", base_model=str(ROOT / "models" / "yolo11n.pt"),
+                               epochs=2, imgsz=160)
+        w.finished_signal.connect(lambda ok, msg, path, meta: res.append((ok, msg, path, meta)))
+        w.run()
+        ok, msg, path, meta = res[0]
+        self.assertTrue(ok, msg)
+        self.assertTrue(Path(path).is_file())
+        self.assertEqual(meta["type"], "yolo_finetune")
+        self.assertEqual(meta["frozen_layers"], 10)
+        self.assertIn("recommended_conf", meta)
+        self.assertEqual(list_fewshot_models(TaskType.DETECTION)[0][0], path)
+        self.assertEqual(list_fewshot_models(TaskType.SEGMENTATION), [])
+
+    def test_fewshot_dialog_builds(self) -> None:
+        from PySide6.QtWidgets import QApplication
+
+        from ui.widgets.fewshot_dialog import FewShotTrainDialog
+
+        app = QApplication.instance() or QApplication([])
+        st = ProjectStore()
+        st.autosave = False
+        st.task = TaskType.OBB
+        dlg = FewShotTrainDialog(st)
+        self.assertFalse(dlg.btn_start.isEnabled())  # nothing labeled -> blocked with an explanation
         self.assertIsNotNone(app)
 
 

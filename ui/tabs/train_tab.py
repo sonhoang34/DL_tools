@@ -248,7 +248,7 @@ class TrainTab(QWidget):
 
         self.cmb_backend.blockSignals(True)
         self.cmb_backend.clear()
-        for bid, bname in list_backends_for_task(task):
+        for bid, bname in list_backends_for_task(task, trainable_only=True):
             self.cmb_backend.addItem(bname, bid)
         self.cmb_backend.blockSignals(False)
         self._refresh_models_for_backend()

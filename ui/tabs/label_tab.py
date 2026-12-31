@@ -47,6 +47,7 @@ class LabelTab(QWidget):
     RIGHT_PANEL_WIDTH = 340
 
     dataset_exported = Signal(object, str)  # (TaskType, dataset_path)
+    fewshot_model_ready = Signal(object, str, str)  # (TaskType, model_path, image folder) -> Auto Label
     status_message = Signal(str)
 
     def __init__(self, parent=None) -> None:
@@ -97,6 +98,14 @@ class LabelTab(QWidget):
 
         top_bar.addStretch()
 
+        self.btn_fewshot = QPushButton("🧠 Train few-shot")
+        self.btn_fewshot.setToolTip(
+            "Train nhanh một model từ các ảnh đã gán trong dự án này (Classification: vài giây, "
+            "Detection/OBB/Segmentation: 1–3 phút trên GPU) để Auto Label phần còn lại."
+        )
+        self.btn_fewshot.clicked.connect(self._open_fewshot_dialog)
+        top_bar.addWidget(self.btn_fewshot)
+
         self.btn_aug = QPushButton("✨ Augmentation + Preview")
         self.btn_aug.setProperty("accent", "warning")
         self.btn_aug.clicked.connect(self._open_augment_dialog)
@@ -123,6 +132,16 @@ class LabelTab(QWidget):
         self.btn_del_ann = QPushButton("🗑 Xóa nhãn")
         self.btn_del_ann.clicked.connect(lambda: self.canvas.delete_selected())
         tools_row.addWidget(self.btn_del_ann)
+
+        self.btn_bg = QPushButton("∅ Ảnh trống (E)")
+        self.btn_bg.setCheckable(True)
+        self.btn_bg.setToolTip(
+            "Đánh dấu ảnh đã xem và KHÔNG có đối tượng nào.\n"
+            "Ảnh trống được dùng làm ảnh nền khi train / xuất dataset, giúp model bớt báo giả.\n"
+            "Bấm lần nữa để bỏ đánh dấu."
+        )
+        self.btn_bg.clicked.connect(self._toggle_background)
+        tools_row.addWidget(self.btn_bg)
 
         self.btn_fit = QPushButton("🔍 Fit ảnh")
         self.btn_fit.clicked.connect(lambda: self.canvas.fit_to_view())
@@ -273,6 +292,7 @@ class LabelTab(QWidget):
         QShortcut(QKeySequence("A"), self, self._prev_image)
         QShortcut(QKeySequence("D"), self, self._next_image)
         QShortcut(QKeySequence("N"), self, self._next_unlabeled_image)
+        QShortcut(QKeySequence("E"), self, self._toggle_background)
         for num in range(1, 10):
             QShortcut(QKeySequence(str(num)), self, lambda n=num: self._select_class_by_hotkey(n - 1))
 
@@ -320,6 +340,7 @@ class LabelTab(QWidget):
         self.store.save()
         self.canvas.set_task(task)
         self._update_task_hint()
+        self._sync_background_button()
 
     def _update_task_hint(self) -> None:
         task: TaskType = self.cmb_task.currentData()
@@ -387,16 +408,17 @@ class LabelTab(QWidget):
         self._row_to_idx = []
         select_row = -1
         for idx, p in enumerate(self.store.image_paths):
-            labeled = self.store.is_labeled(p)
-            if (mode == "labeled" and not labeled) or (mode == "unlabeled" and labeled):
+            reviewed = self.store.is_reviewed(p)
+            if (mode == "labeled" and not reviewed) or (mode == "unlabeled" and reviewed):
                 continue
             name = self._display_name(p)
             if needle and needle not in name.lower():
                 continue
-            item = QListWidgetItem(f"{'✓' if labeled else '○'}  {name}")
+            mark, color = self._image_marker(p)
+            item = QListWidgetItem(f"{mark}  {name}")
             item.setToolTip(str(p))
-            if labeled:
-                item.setForeground(QColor("#3FB950"))
+            if color is not None:
+                item.setForeground(color)
             self.img_list.addItem(item)
             if cur_path is not None and p == cur_path:
                 select_row = len(self._row_to_idx)
@@ -406,9 +428,53 @@ class LabelTab(QWidget):
             self.img_list.blockSignals(True)
             self.img_list.setCurrentRow(select_row)
             self.img_list.blockSignals(False)
+        shown = f" | Đang hiện: {len(self._row_to_idx)}" if len(self._row_to_idx) != len(self.store.image_paths) else ""
+        self.img_stats_lbl.setText(self._stats_text() + shown)
+
+    def _image_marker(self, p: Path):
+        if self.store.is_labeled(p):
+            return "✓", QColor("#3FB950")
+        if self.store.is_background(p):
+            return "∅", QColor("#8FA3B8")
+        return "○", None
+
+    def _stats_text(self) -> str:
         total, labeled, total_anns = self.store.stats()
-        shown = f" | Đang hiện: {len(self._row_to_idx)}" if len(self._row_to_idx) != total else ""
-        self.img_stats_lbl.setText(f"Ảnh: {total} | Đã nhãn: {labeled} | Tổng nhãn: {total_anns}{shown}")
+        n_bg = len(self.store.background)
+        return f"Ảnh: {total} | Đã nhãn: {labeled}" + (f" | Trống: {n_bg}" if n_bg else "") + f" | Tổng nhãn: {total_anns}"
+
+    def _sync_background_button(self) -> None:
+        is_cls = self.store.task == TaskType.CLASSIFICATION
+        self.btn_bg.setEnabled(self._current_img_path is not None and not is_cls)
+        self.btn_bg.blockSignals(True)
+        self.btn_bg.setChecked(self._current_img_path is not None and self.store.is_background(self._current_img_path))
+        self.btn_bg.blockSignals(False)
+
+    def _toggle_background(self) -> None:
+        p = self._current_img_path
+        if p is None or self.store.task == TaskType.CLASSIFICATION:
+            self._sync_background_button()
+            return
+        if self.store.is_background(p):
+            self.store.set_background(p, False)
+            self.status_message.emit(f"Đã bỏ đánh dấu ảnh trống: {p.name}")
+        else:
+            n = len(self.store.get_annotations(p))
+            if n:
+                ans = QMessageBox.question(
+                    self, "Đánh dấu ảnh trống",
+                    f"Ảnh này đang có {n} nhãn. Xóa hết và đánh dấu là ảnh trống (không có đối tượng)?\n(Ctrl+Z để hoàn tác)",
+                )
+                if ans != QMessageBox.StandardButton.Yes:
+                    self._sync_background_button()
+                    return
+            self.store.set_background(p, True)
+            self.canvas.set_annotations([])
+            self.status_message.emit(f"Đã đánh dấu ảnh trống: {p.name}")
+        self._refresh_ann_list(self.store.get_annotations(p))
+        self._update_current_image_marker()
+        self._refresh_class_list()
+        self._update_undo_buttons()
 
     def _on_image_selected(self, row: int) -> None:
         if row < 0 or row >= len(self._row_to_idx):
@@ -425,6 +491,7 @@ class LabelTab(QWidget):
         self.canvas.set_image_bgr(self._current_img_bgr, anns, fit=True)
         self._refresh_ann_list(anns)
         self._update_undo_buttons()
+        self._sync_background_button()
 
     def _prev_image(self) -> None:
         r = self.img_list.currentRow()
@@ -446,7 +513,7 @@ class LabelTab(QWidget):
             start = paths.index(self._current_img_path) + 1
         for k in range(len(paths)):
             idx = (start + k) % len(paths)
-            if self.store.is_labeled(paths[idx]):
+            if self.store.is_reviewed(paths[idx]):
                 continue
             if idx not in self._row_to_idx:
                 self.img_search_edit.blockSignals(True)
@@ -594,6 +661,11 @@ class LabelTab(QWidget):
     def _refresh_ann_list(self, anns: List[Annotation]) -> None:
         self.ann_list.blockSignals(True)
         self.ann_list.clear()
+        if not anns and self._current_img_path is not None and self.store.is_background(self._current_img_path):
+            hint = QListWidgetItem("∅ Ảnh trống — không có đối tượng (dùng làm ảnh nền)")
+            hint.setForeground(QColor("#8FA3B8"))
+            hint.setFlags(Qt.ItemFlag.NoItemFlags)
+            self.ann_list.addItem(hint)
         for i, a in enumerate(anns):
             cfg = self.store.get_class(a.class_id)
             cname = cfg.name if cfg else f"class_{a.class_id}"
@@ -608,12 +680,12 @@ class LabelTab(QWidget):
     def _update_current_image_marker(self) -> None:
         row = self.img_list.currentRow()
         if row >= 0 and self._current_img_path is not None:
-            labeled = self.store.is_labeled(self._current_img_path)
+            mark, color = self._image_marker(self._current_img_path)
             item = self.img_list.item(row)
-            item.setText(f"{'✓' if labeled else '○'}  {self._display_name(self._current_img_path)}")
-            item.setForeground(QColor("#3FB950") if labeled else QColor("#E6EDF3"))
-        total, labeled, total_anns = self.store.stats()
-        self.img_stats_lbl.setText(f"Ảnh: {total} | Đã nhãn: {labeled} | Tổng nhãn: {total_anns}")
+            item.setText(f"{mark}  {self._display_name(self._current_img_path)}")
+            item.setForeground(color if color is not None else QColor("#E6EDF3"))
+        self.img_stats_lbl.setText(self._stats_text())
+        self._sync_background_button()
 
     def _update_undo_buttons(self) -> None:
         if self._current_img_path is None:
@@ -660,6 +732,18 @@ class LabelTab(QWidget):
             self.aug_config = dlg.get_config()
             status = "BẬT" if self.aug_config.enabled else "TẮT"
             self.status_message.emit(f"Đã lưu cấu hình Augmentation ({status}, +{self.aug_config.copies_per_image} bản sao/ảnh Train).")
+
+    def _open_fewshot_dialog(self) -> None:
+        if not self.store.image_paths:
+            QMessageBox.information(self, "Chưa có ảnh", "Hãy mở thư mục ảnh và gán nhãn vài ảnh trước.")
+            return
+        self.flush_project()
+        from ui.widgets.fewshot_dialog import FewShotTrainDialog
+
+        dlg = FewShotTrainDialog(self.store, self)
+        folder = str(self.store.root_dir or "")
+        dlg.model_ready.connect(lambda task, path: self.fewshot_model_ready.emit(task, path, folder))
+        dlg.exec()
 
     def _open_export_dialog(self) -> None:
         total, labeled, _ = self.store.stats()

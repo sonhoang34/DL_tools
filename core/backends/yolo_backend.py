@@ -454,7 +454,7 @@ class UltralyticsYOLOBackend(BaseModelBackend):
         model.add_callback("on_train_batch_end", on_train_batch_end)
 
         t0 = time.perf_counter()
-        model.train(
+        train_args = dict(
             data=data_src,
             epochs=int(cfg.epochs),
             imgsz=int(cfg.imgsz),
@@ -470,6 +470,8 @@ class UltralyticsYOLOBackend(BaseModelBackend):
             verbose=False,
             plots=True,
         )
+        train_args.update(cfg.extra or {})  # e.g. few-shot: freeze backbone, stronger augmentation
+        model.train(**train_args)
         elapsed = time.perf_counter() - t0
 
         save_dir = Path(getattr(model.trainer, "save_dir", project_dir))

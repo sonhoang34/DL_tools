@@ -24,8 +24,12 @@ def get_available_devices() -> List[Tuple[str, str]]:
     return devices
 
 
-def list_backends_for_task(task: TaskType) -> List[Tuple[str, str]]:
-    return [(b.backend_id, b.display_name) for b in BackendRegistry.for_task(task)]
+def list_backends_for_task(task: TaskType, trainable_only: bool = False) -> List[Tuple[str, str]]:
+    return [
+        (b.backend_id, b.display_name)
+        for b in BackendRegistry.for_task(task)
+        if not trainable_only or b.supports_training
+    ]
 
 
 def list_models_for_task(task: TaskType, backend_id: Optional[str] = None) -> List[Tuple[str, str]]:

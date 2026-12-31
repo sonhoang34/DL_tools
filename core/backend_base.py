@@ -3,7 +3,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 import numpy as np
 
@@ -27,6 +27,7 @@ class TrainConfig:
     workers: int = 0  # DataLoader worker processes (0 = load in the training thread)
     cache: str = ""  # Ultralytics image cache: "" (off), "ram" or "disk"
     class_balance: bool = False  # oversample rare classes (Classification, TorchVision backend)
+    extra: Dict[str, Any] = field(default_factory=dict)  # backend-specific overrides (e.g. YOLO freeze / augmentation)
 
 
 @dataclass
@@ -79,6 +80,7 @@ class BaseModelBackend(ABC):
     display_name: str = "Base Backend"
     supported_tasks: Set[TaskType] = set()
     model_extensions: Tuple[str, ...] = (".pt",)
+    supports_training: bool = True  # False = inference-only backend (hidden from the Train tab)
 
     def supports(self, task: TaskType) -> bool:
         return TaskType.coerce(task) in self.supported_tasks

@@ -7,6 +7,7 @@ from typing import Dict, List, Optional
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QDoubleSpinBox,
     QFileDialog,
@@ -29,6 +30,15 @@ from core.augmentation import AugmentConfig
 from core.autolabel_engine import AutoLabelWorker, read_model_info
 from core.autolabel_merge import FRESH_MODE, MERGE_MODES, MERGE_MODES_HELP, apply_autolabel, existing_project_summary
 from core.dataset_io import ExportSummary, export_dataset
+from core.fewshot_train import list_fewshot_models, read_fewshot_meta
+from core.fewshot_yoloe import (
+    FEWSHOT_TASKS,
+    MIN_EXAMPLES_HINT,
+    FewShotAutoLabelWorker,
+    collect_references,
+    example_counts,
+    list_yoloe_models,
+)
 from core.io_utils import collect_images, imread_unicode
 from core.project_store import ProjectStore
 from core.task_registry import TaskRegistry
@@ -41,6 +51,10 @@ from ui.widgets.export_dialog import ExportDatasetDialog
 _HINT_STYLE = "color: #8B949E;"
 _INFO_OK = "color: #3FB950;"
 _INFO_WARN = "color: #F59E0B;"
+SOURCE_MODEL = "model"
+SOURCE_FEWSHOT = "fewshot"
+SOURCE_YOLOE = "yoloe"
+_CONF_DEFAULT = {SOURCE_MODEL: 0.35, SOURCE_FEWSHOT: 0.25, SOURCE_YOLOE: 0.25}
 
 
 class AutoLabelTab(QWidget):
@@ -58,7 +72,7 @@ class AutoLabelTab(QWidget):
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self.store = ProjectStore()
-        self._worker: Optional[AutoLabelWorker] = None
+        self._worker = None  # AutoLabelWorker | FewShotAutoLabelWorker
         self._row_to_idx: List[int] = []
         self._has_result = False
         self._changed_keys: set = set()
@@ -116,7 +130,18 @@ class AutoLabelTab(QWidget):
             w.setStyleSheet("background: transparent;")
             return w
 
-        # Row 0 — ① model
+        # Row 0 — ① source / task / backend / model
+        self.cmb_source = QComboBox()
+        self.cmb_source.addItem("Model đã train", SOURCE_MODEL)
+        self.cmb_source.addItem("Few-shot (tự train)", SOURCE_FEWSHOT)
+        self.cmb_source.addItem("Theo mẫu — YOLOE few-shot", SOURCE_YOLOE)
+        self.cmb_source.setToolTip(
+            "Model đã train: dùng model .pt có sẵn.\n"
+            "Few-shot (tự train): model train nhanh ở Tab Gán nhãn → 'Train few-shot' (cả 4 bài toán).\n"
+            "Theo mẫu (YOLOE): gán tay vài khung cho mỗi lớp ở Tab Gán nhãn (cùng thư mục ảnh),\n"
+            "YOLOE học từ các khung đó rồi tự đánh nhãn phần còn lại — không cần train.\n"
+            "Chỉ hỗ trợ Object Detection và Segmentation."
+        )
         self.cmb_task = QComboBox()
         for spec in TaskRegistry.autolabel_tasks():
             self.cmb_task.addItem(spec.display_name, spec.task)
@@ -124,6 +149,7 @@ class AutoLabelTab(QWidget):
         if idx_det >= 0:
             self.cmb_task.setCurrentIndex(idx_det)
         self.cmb_task.currentIndexChanged.connect(self._refresh_backends)
+        self.cmb_task.currentIndexChanged.connect(self._enforce_fewshot_task)
         self.cmb_backend = QComboBox()
         self.cmb_backend.currentIndexChanged.connect(self._refresh_models)
         self.cmb_model = QComboBox()
@@ -138,14 +164,14 @@ class AutoLabelTab(QWidget):
         cust.addWidget(self.custom_model_edit, 1)
         cust.addWidget(btn_m)
 
-        grid.addWidget(lbl("① Bài toán:"), 0, 0)
-        grid.addWidget(self.cmb_task, 0, 1)
-        grid.addWidget(lbl("Backend:"), 0, 2)
-        grid.addWidget(self.cmb_backend, 0, 3)
-        grid.addWidget(lbl("Model:"), 0, 4)
-        grid.addWidget(self.cmb_model, 0, 5)
-        grid.addWidget(lbl("File riêng:"), 0, 6)
-        grid.addLayout(cust, 0, 7)
+        grid.addWidget(lbl("① Nguồn:"), 0, 0)
+        grid.addWidget(self.cmb_source, 0, 1)
+        grid.addWidget(lbl("Bài toán:"), 0, 2)
+        grid.addWidget(self.cmb_task, 0, 3)
+        grid.addWidget(lbl("Backend:"), 0, 4)
+        grid.addWidget(self.cmb_backend, 0, 5)
+        grid.addWidget(lbl("Model:"), 0, 6)
+        grid.addWidget(self.cmb_model, 0, 7)
 
         # Row 1 — device / thresholds / model info
         self.cmb_device = QComboBox()
@@ -153,7 +179,8 @@ class AutoLabelTab(QWidget):
             self.cmb_device.addItem(lbl_txt, val)
         thr = QHBoxLayout()
         self.spin_conf = QDoubleSpinBox()
-        self.spin_conf.setRange(0.05, 0.95)
+        self.spin_conf.setRange(0.01, 0.95)
+        self.spin_conf.setDecimals(3)
         self.spin_conf.setSingleStep(0.05)
         self.spin_conf.setValue(0.35)
         self.spin_conf.setPrefix("Conf ")
@@ -163,18 +190,24 @@ class AutoLabelTab(QWidget):
         self.spin_iou.setSingleStep(0.05)
         self.spin_iou.setValue(0.50)
         self.spin_iou.setPrefix("IoU ")
-        self.spin_iou.setToolTip("Ngưỡng gộp các khung trùng nhau (NMS)")
+        self.spin_iou.setToolTip(
+            "Ngưỡng gộp khung trùng CÙNG LỚP (NMS): hai khung chồng nhau quá mức này thì chỉ giữ 1.\n"
+            "THẤP hơn (0.4–0.5) = gộp mạnh, ít khung trùng.  CAO (0.7+) = giữ nhiều khung chồng nhau.\n"
+            "Khung trùng KHÁC lớp được xử lý bởi tùy chọn 'Mỗi vật chỉ 1 nhãn'."
+        )
         thr.addWidget(self.spin_conf, 1)
         thr.addWidget(self.spin_iou, 1)
         self.model_info_lbl = QLabel("")
         self.model_info_lbl.setStyleSheet(_HINT_STYLE)
         self.cmb_device.setToolTip("Thiết bị chạy model")
 
-        grid.addWidget(lbl("Thiết bị:"), 1, 0)
-        grid.addWidget(self.cmb_device, 1, 1)
-        grid.addWidget(lbl("Ngưỡng:"), 1, 2)
-        grid.addLayout(thr, 1, 3)
-        grid.addWidget(self.model_info_lbl, 1, 5, 1, 3)
+        grid.addWidget(lbl("File riêng:"), 1, 0)
+        grid.addLayout(cust, 1, 1)
+        grid.addWidget(lbl("Thiết bị:"), 1, 2)
+        grid.addWidget(self.cmb_device, 1, 3)
+        grid.addWidget(lbl("Ngưỡng:"), 1, 4)
+        grid.addLayout(thr, 1, 5)
+        grid.addWidget(self.model_info_lbl, 1, 6, 1, 2)
 
         # Row 2 — ③ input images, merge mode, run
         fold = QHBoxLayout()
@@ -224,6 +257,10 @@ class AutoLabelTab(QWidget):
         # A different model has different classes: old ticks no longer apply
         self.custom_model_edit.textChanged.connect(self._on_model_source_changed)
         self.cmb_model.currentIndexChanged.connect(lambda _i: self._on_model_source_changed())
+        # Few-shot classes come from the folder's labels: a new folder means a new class list
+        self.folder_edit.textChanged.connect(lambda _t: self._is_fewshot() and self.class_filter.clear_classes())
+        self.cmb_source.currentIndexChanged.connect(self._on_source_changed)
+        self.cmb_source.currentIndexChanged.connect(self._update_folder_info)
         return box
 
     def _build_classes_panel(self) -> QWidget:
@@ -231,6 +268,14 @@ class AutoLabelTab(QWidget):
         lay = QVBoxLayout(box)
         self.class_filter = ClassFilterWidget(self._read_classes_of_current_model, self, list_height=0)
         lay.addWidget(self.class_filter)
+        self.chk_one_label = QCheckBox("Mỗi vật chỉ 1 nhãn")
+        self.chk_one_label.setChecked(True)
+        self.chk_one_label.setToolTip(
+            "Model chỉ gộp khung trùng CÙNG lớp, nên một vật có thể nhận nhiều nhãn khác lớp\n"
+            "(ví dụ pill_2 0.86 và pill_4 0.01 trên cùng viên thuốc). Bật để giữ nhãn tin cậy nhất,\n"
+            "và không thêm nhãn mới đè lên nhãn có sẵn của vật đó."
+        )
+        lay.addWidget(self.chk_one_label)
         box.setMinimumWidth(240)
         return box
 
@@ -299,11 +344,69 @@ class AutoLabelTab(QWidget):
 
     # ------------------------------------------------------------------ model selection
     def set_model_path(self, task: TaskType, path: str) -> None:
+        # A freshly trained model is an ordinary model, not a YOLOE prompt model
+        self.cmb_source.setCurrentIndex(self.cmb_source.findData(SOURCE_MODEL))
         idx = self.cmb_task.findData(task)
         if idx >= 0:
             self.cmb_task.setCurrentIndex(idx)
         if path:
             self.custom_model_edit.setText(path)
+
+    def _is_fewshot(self) -> bool:
+        """YOLOE visual-prompt mode (examples read from the folder)."""
+        return hasattr(self, "cmb_source") and self.cmb_source.currentData() == SOURCE_YOLOE
+
+    def _is_trained_fewshot(self) -> bool:
+        """Self-trained few-shot models from runs/fewshot."""
+        return hasattr(self, "cmb_source") and self.cmb_source.currentData() == SOURCE_FEWSHOT
+
+    def use_fewshot_model(self, task: TaskType, model_path: str, folder: str = "") -> None:
+        """Called after 'Train few-shot' → 'Dùng ở Tab Auto Label'."""
+        self.cmb_source.setCurrentIndex(self.cmb_source.findData(SOURCE_FEWSHOT))
+        idx = self.cmb_task.findData(task)
+        if idx >= 0:
+            self.cmb_task.setCurrentIndex(idx)
+        self.custom_model_edit.clear()
+        self._refresh_models()
+        j = self.cmb_model.findData(model_path)
+        if j >= 0:
+            self.cmb_model.setCurrentIndex(j)
+        if folder:
+            self.folder_edit.setText(folder)
+
+    def _on_source_changed(self, *_args) -> None:
+        fewshot = self._is_fewshot()
+        prev = getattr(self, "_prev_source", SOURCE_MODEL)
+        self._prev_source = self.cmb_source.currentData()
+        # YOLOE few-shot: Detection & Segmentation only
+        model = self.cmb_task.model()
+        for i in range(self.cmb_task.count()):
+            item = model.item(i)
+            if item is not None:
+                item.setEnabled(not fewshot or self.cmb_task.itemData(i) in FEWSHOT_TASKS)
+        self._enforce_fewshot_task()
+        if abs(self.spin_conf.value() - _CONF_DEFAULT.get(prev, 0.35)) < 1e-6:
+            self.spin_conf.setValue(_CONF_DEFAULT[self.cmb_source.currentData()])
+        if fewshot:
+            self.custom_model_edit.setPlaceholderText("hoặc file yoloe-*-seg.pt riêng")
+            self.class_filter.set_read_button_text(
+                "📋 Đọc lớp && mẫu từ thư mục ảnh",  # "&&" = literal & on a button
+                "Chưa đọc lớp — sẽ dùng mọi lớp đã có mẫu trong thư mục ảnh. Bấm 'Đọc lớp & mẫu…' để xem số mẫu và chọn lớp.",
+            )
+        else:
+            self.custom_model_edit.setPlaceholderText("hoặc file model riêng (.pt) — được ưu tiên")
+            self.class_filter.set_read_button_text(
+                "📋 Đọc lớp từ model",
+                "Chưa đọc lớp — sẽ đánh nhãn TẤT CẢ lớp của model. Bấm 'Đọc lớp từ model' để chọn.",
+            )
+        self._refresh_models()
+
+    def _enforce_fewshot_task(self, *_args) -> None:
+        if self._is_fewshot() and self.cmb_task.currentData() not in FEWSHOT_TASKS:
+            idx = self.cmb_task.findData(TaskType.DETECTION)
+            if idx >= 0:
+                self.cmb_task.setCurrentIndex(idx)
+            self.status_message.emit("Auto Label theo mẫu (YOLOE) chỉ hỗ trợ Object Detection và Segmentation.")
 
     def _refresh_backends(self) -> None:
         task: TaskType = self.cmb_task.currentData()
@@ -318,8 +421,21 @@ class AutoLabelTab(QWidget):
         task: TaskType = self.cmb_task.currentData()
         backend_id = self.cmb_backend.currentData()
         self.cmb_model.clear()
-        for val, lbl in list_models_for_task(task, backend_id):
-            self.cmb_model.addItem(lbl, val)
+        if self._is_fewshot():
+            models = list_yoloe_models()
+            for val, lbl in models:
+                self.cmb_model.addItem(lbl, val)
+            if not models:
+                self.cmb_model.addItem("(chưa có yoloe-*.pt trong thư mục models/)", "")
+        elif self._is_trained_fewshot():
+            fs_models = list_fewshot_models(task)
+            for val, lbl, _t in fs_models:
+                self.cmb_model.addItem(lbl, val)
+            if not fs_models:
+                self.cmb_model.addItem("(chưa có model few-shot cho bài toán này — Tab Gán nhãn → Train few-shot)", "")
+        else:
+            for val, lbl in list_models_for_task(task, backend_id):
+                self.cmb_model.addItem(lbl, val)
         if hasattr(self, "class_filter"):
             self._on_model_source_changed()
 
@@ -332,9 +448,24 @@ class AutoLabelTab(QWidget):
     def _on_model_source_changed(self, *_args) -> None:
         custom = self._using_custom_file()
         self.cmb_model.setEnabled(not custom)
-        self.cmb_backend.setEnabled(not custom)
+        self.cmb_backend.setEnabled(not custom and not self._is_fewshot() and not self._is_trained_fewshot())
         self.class_filter.clear_classes()
-        if custom:
+        if self._is_trained_fewshot() and not custom:
+            meta = read_fewshot_meta(self._current_model_path()) if self._current_model_path() else None
+            if meta:
+                rc = meta.get("recommended_conf")
+                if isinstance(rc, (int, float)):
+                    self.spin_conf.setValue(float(rc))  # calibrated when the model was trained
+                q = meta.get("quality") or {}
+                q_txt = f" · {q.get('metric')} {q['value'] * 100:.0f}%" if isinstance(q.get("value"), (int, float)) else ""
+                self._set_model_info(
+                    f"Few-shot · {len(meta.get('classes', []))} lớp · {meta.get('labeled_images', '?')} ảnh mẫu{q_txt}"
+                    + (f" · conf đề xuất {rc:.2f}" if isinstance(rc, (int, float)) else ""), _HINT_STYLE)
+            else:
+                self._set_model_info("", _HINT_STYLE)
+        elif self._is_fewshot():
+            self._set_model_info("YOLOE học từ các khung đã gán tay trong thư mục ảnh (Tab Gán nhãn).", _HINT_STYLE)
+        elif custom:
             self._set_model_info(f"Đang dùng file riêng: {Path(self.custom_model_edit.text().strip()).name}", _HINT_STYLE)
         else:
             self._set_model_info("", _HINT_STYLE)
@@ -343,11 +474,42 @@ class AutoLabelTab(QWidget):
         self.model_info_lbl.setText(text)
         self.model_info_lbl.setStyleSheet(style)
 
-    def _read_classes_of_current_model(self) -> Optional[List[str]]:
+    def _load_folder_project(self, image_paths: Optional[List[Path]] = None) -> ProjectStore:
+        """Read the labels already in the input folder (never writes anything)."""
+        folder = self.folder_edit.text().strip()
+        if not folder or not Path(folder).is_dir():
+            raise ValueError("Hãy chọn thư mục ảnh (bước ③) — YOLOE lấy mẫu từ các ảnh đã gán nhãn trong thư mục đó.")
+        st = ProjectStore()
+        st.autosave = False
+        if not st.load_from_folder(folder, image_paths or [], quarantine_corrupt=False):
+            raise ValueError(
+                "Thư mục ảnh chưa có nhãn mẫu.\nHãy mở thư mục này ở Tab Gán nhãn, vẽ tay vài khung cho mỗi lớp "
+                f"(nên ≥{MIN_EXAMPLES_HINT} mẫu / lớp, trên nhiều ảnh khác nhau) rồi đọc lại."
+            )
+        return st
+
+    def _read_fewshot_classes(self):
+        st = self._load_folder_project()
+        boxes, images = example_counts(st)
+        names = [c.name for c in st.classes]
+        notes = {}
+        for n in names:
+            b, k = boxes.get(n, 0), images.get(n, 0)
+            if b == 0:
+                notes[n] = "!chưa có mẫu"
+            else:
+                notes[n] = f"{b} mẫu / {k} ảnh" + (f"  (nên ≥{MIN_EXAMPLES_HINT})" if b < MIN_EXAMPLES_HINT else "")
+        with_examples = sum(1 for n in names if boxes.get(n, 0) > 0)
+        self._set_model_info(f"✓ YOLOE theo mẫu · {with_examples}/{len(names)} lớp có mẫu", _INFO_OK if with_examples else _INFO_WARN)
+        return names, notes
+
+    def _read_classes_of_current_model(self):
+        if self._is_fewshot():
+            return self._read_fewshot_classes()
         model_path = self._current_model_path()
         if not model_path:
             raise ValueError("Chưa chọn model.")
-        backend_id = None if self._using_custom_file() else self.cmb_backend.currentData()
+        backend_id = None if (self._using_custom_file() or self._is_trained_fewshot()) else self.cmb_backend.currentData()
         names, model_task = read_model_info(model_path, self.cmb_task.currentData(), backend_id)
         # Follow the model's real task so the run and the preview use the right shapes
         if model_task is not None and model_task != self.cmb_task.currentData():
@@ -381,6 +543,16 @@ class AutoLabelTab(QWidget):
             self.folder_info_lbl.setVisible(False)
             return
         labeled, n_cls = info
+        if self._is_fewshot():
+            # In few-shot mode the existing labels ARE the examples: inform, don't warn
+            self.folder_info_lbl.setStyleSheet(_HINT_STYLE)
+            self.folder_info_lbl.setText(
+                f"Thư mục có {labeled} ảnh đã gán nhãn ({n_cls} lớp) — YOLOE dùng các khung này làm mẫu. "
+                f"Ảnh đã gán xử lý theo chế độ '{self.cmb_merge.currentText()}'."
+            )
+            self.folder_info_lbl.setVisible(True)
+            return
+        self.folder_info_lbl.setStyleSheet(_INFO_WARN)
         if self.cmb_merge.currentData() == FRESH_MODE:
             text = (f"Thư mục đã có nhãn ({labeled} ảnh, {n_cls} lớp) — chế độ hiện tại BỎ QUA nhãn cũ: "
                     "kết quả chỉ gồm các lớp đã chọn.")
@@ -413,6 +585,28 @@ class AutoLabelTab(QWidget):
             QMessageBox.warning(self, "Chưa chọn lớp", "Hãy chọn ít nhất 1 lớp cần đánh nhãn (bước ②).")
             return
 
+        references = None
+        if self._is_fewshot():
+            if task not in FEWSHOT_TASKS:
+                QMessageBox.warning(self, "Chưa hỗ trợ", "Auto Label theo mẫu chỉ hỗ trợ Object Detection và Segmentation.")
+                return
+            if not Path(model_path).is_file():
+                QMessageBox.warning(self, "Thiếu model YOLOE", "Hãy đặt file yoloe-*-seg.pt vào thư mục models/ hoặc chọn File riêng.")
+                return
+            try:
+                ref_store = self._load_folder_project(imgs)
+            except ValueError as ex:
+                QMessageBox.warning(self, "Chưa có mẫu", str(ex))
+                return
+            boxes, _ = example_counts(ref_store)
+            wanted = self.class_filter.selected_names() or self.class_filter.all_names() or [
+                c.name for c in ref_store.classes if boxes.get(c.name, 0) > 0
+            ]
+            references = collect_references(ref_store, wanted)
+            if not references.images:
+                QMessageBox.warning(self, "Chưa có mẫu", "Các lớp đã chọn chưa có khung mẫu nào trong thư mục ảnh.")
+                return
+
         # Start from the labels already in this folder (read-only) so the merge mode can protect them
         self.store = ProjectStore()
         self.store.autosave = False  # preview only: never overwrite a project file already in this folder
@@ -433,16 +627,27 @@ class AutoLabelTab(QWidget):
         self.prog.setVisible(True)
         self.prog.setValue(0)
 
-        self._worker = AutoLabelWorker(
-            model_path=model_path,
-            image_paths=imgs,
-            task=task,
-            conf=float(self.spin_conf.value()),
-            iou=float(self.spin_iou.value()),
-            device=str(self.cmb_device.currentData()),
-            backend_id=None if self._using_custom_file() else self.cmb_backend.currentData(),
-            class_filter=self.class_filter.selected_names(),
-        )
+        if references is not None:
+            self._worker = FewShotAutoLabelWorker(
+                model_path=model_path,
+                image_paths=imgs,
+                references=references,
+                task=task,
+                conf=float(self.spin_conf.value()),
+                iou=float(self.spin_iou.value()),
+                device=str(self.cmb_device.currentData()),
+            )
+        else:
+            self._worker = AutoLabelWorker(
+                model_path=model_path,
+                image_paths=imgs,
+                task=task,
+                conf=float(self.spin_conf.value()),
+                iou=float(self.spin_iou.value()),
+                device=str(self.cmb_device.currentData()),
+                backend_id=None if (self._using_custom_file() or self._is_trained_fewshot()) else self.cmb_backend.currentData(),
+                class_filter=self.class_filter.selected_names(),
+            )
         self._worker.progress_signal.connect(self._on_progress)
         self._worker.finished_signal.connect(self._on_finished)
         self._worker.start()
@@ -475,6 +680,7 @@ class AutoLabelTab(QWidget):
             mode=str(self.cmb_merge.currentData()),
             selected=self.class_filter.selected_names(),
             record_undo=False,
+            one_label_per_object=self.chk_one_label.isChecked(),
         )
         msg = f"{msg}\nGhép vào dự án: {stats.summary()}."
         self._changed_keys = stats.changed_keys

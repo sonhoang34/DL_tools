@@ -20,6 +20,8 @@ Hoặc nhấp đúp vào `run.bat`.
   - **Segmentation**: vẽ đa giác (Polygon), click đỉnh, nhấp đúp / chuột phải / Enter để khép kín, kéo đỉnh để chỉnh.
 - **Sửa lớp (Edit Class)**: đổi tên đồng bộ, chọn màu, chỉnh độ dày viền, chỉnh độ trong suốt overlay, bật/tắt hiển thị từng lớp.
 - **Undo / Redo (`Ctrl+Z` / `Ctrl+Y`)** riêng cho từng ảnh.
+- **∅ Ảnh trống (`E`)**: đánh dấu ảnh đã xem và không có đối tượng nào — được dùng làm ảnh nền khi train / xuất dataset (YOLO: file nhãn rỗng), giúp model bớt báo giả.
+- **🧠 Train few-shot**: train nhanh một model từ các ảnh đã gán trong dự án, dùng ngay cho Auto Label (xem mục *Few-shot* bên dưới).
 - **Danh sách ảnh**: hiện đường dẫn theo thư mục con (phân biệt ảnh trùng tên giữa các track), lọc *Chưa gán nhãn / Đã gán nhãn*, ô tìm kiếm; phím `A` / `D` chuyển ảnh, `N` nhảy tới ảnh **chưa gán nhãn** tiếp theo.
 - **Nạp lại Dataset sẵn có**: tự động nhận diện định dạng **YOLO**, **COCO JSON**, hoặc **Classification Folder**.
 - **Augmentation + Preview trực tiếp**: nhiễu (Gaussian, Salt & Pepper), xoay ảnh, dịch chuyển + padding (đen / trắng / lặp viền), lật ngang/dọc, sáng/tối, tương phản, làm mờ — kèm xem trước ảnh và tọa độ nhãn sau biến đổi.
@@ -55,6 +57,13 @@ Hoặc nhấp đúp vào `run.bat`.
   - *Thay lớp đã chọn*: lớp khác giữ nguyên.
   - *Bỏ nhãn cũ, chỉ dùng kết quả mới*: không dùng nhãn/lớp có sẵn trong thư mục — chỉ có các lớp đã tick (bản cũ giữ ở `.bak` khi chuyển sang Tab Gán nhãn).
 - Khi thư mục ảnh đã có nhãn, app cảnh báo ngay dưới ô thư mục; danh sách kết quả ghi rõ ảnh nào **nhãn mới**, ảnh nào **giữ nhãn cũ**.
+- **Theo mẫu — YOLOE few-shot** (chỉ *Object Detection* và *Segmentation*), không cần train:
+  1. Đặt file `yoloe-*-seg.pt` (ví dụ `yoloe-26m-seg.pt`) vào `models/`.
+  2. Ở Tab Gán nhãn, mở thư mục ảnh và **vẽ tay vài khung mẫu cho mỗi lớp** — nên ≥ 3 mẫu/lớp, rải trên nhiều ảnh khác nhau (polygon cũng dùng được, app lấy khung bao của nó).
+  3. Ở Tab Auto Label chọn **Nguồn: Theo mẫu — YOLOE few-shot**, cùng thư mục ảnh, bấm *Đọc lớp & mẫu từ thư mục ảnh* để xem số mẫu từng lớp rồi **Chạy**.
+  4. YOLOE gộp đặc trưng các khung mẫu của mỗi lớp thành một "mẫu chuẩn" rồi tìm vật thể tương tự trên các ảnh còn lại: Detection → khung, Segmentation → polygon. Ảnh mẫu được giữ nguyên (chế độ mặc định *Chỉ ảnh chưa có nhãn*).
+  5. Sửa vài ảnh sai rồi chạy lại — càng nhiều mẫu đa dạng, kết quả càng tốt. Ngưỡng Conf mặc định ở chế độ này là 0.25.
+- **Few-shot (tự train)**: dùng model train ở Tab Gán nhãn → *Train few-shot* (cả 4 bài toán). Chọn model là ô Conf tự điền ngưỡng đề xuất đã hiệu chỉnh lúc train.
 
 ## Thư mục kết quả (`runs/`)
 
@@ -64,7 +73,8 @@ Mọi kết quả được gom theo loại hành động; mỗi lần chạy m�
 runs/
 ├─ train/    2026-12-09_1430_cls_exp/      weights/best.pt, biểu đồ, train_log.txt
 ├─ eval/     2026-12-09_1500_cls_exp/      confusion_matrix.png, results.csv, results_metrics.csv
-└─ anomaly/  2026-12-09_1800_anomaly_OK/   anomaly_model.npz
+├─ anomaly/  2026-12-09_1800_anomaly_OK/   anomaly_model.npz
+└─ fewshot/  2026-12-09_1900_det_linhkien/ weights/best.pt (hoặc model.fscls.npz), fewshot.json
 ```
 
 Tên thư mục eval lấy theo tên phiên train của model được đánh giá. Ở Tab Anomaly, để trống ô "File lưu Model" để tự lưu vào `runs/anomaly/`.
@@ -77,3 +87,18 @@ Khi ảnh được tạo ở Tab 1 (Tiền xử lý hàng loạt), thư mục k�
 
 - Đường dẫn, tham số và thiết bị được ghi nhớ giữa các lần mở app (`.vtdl_settings.ini`).
 - Lỗi bất ngờ được hiển thị và ghi chi tiết vào `logs/vtdl.log`.
+
+## Few-shot: gán ít → train nhanh → Auto Label phần còn lại
+
+Ở Tab Gán nhãn bấm **🧠 Train few-shot** (train thẳng từ các ảnh đã gán, không cần xuất dataset):
+
+| Bài toán | Cách train | Dữ liệu nên có | Thời gian |
+|---|---|---|---|
+| Classification | **Mạng prototype**: ResNet18 đóng băng, mỗi lớp một "mẫu chuẩn", so khớp cosine; ảnh không giống lớp nào → để trống ("không chắc") | 3–10 ảnh / lớp | vài giây (CPU được) |
+| Detection / OBB / Segmentation | **Fine-tune few-shot**: YOLO pretrained đúng bài toán, **đóng băng backbone**, augmentation mạnh (mosaic, copy-paste cho seg, xoay/lật cho OBB), số epoch tự chọn theo lượng ảnh | ≥ 10 ảnh, mỗi lớp ≥ 10 đối tượng; nên có vài ảnh trống (∅) | 1–3 phút (GPU) |
+
+- Hộp thoại hiện số ảnh / đối tượng từng lớp và cảnh báo lớp ít mẫu; ít hơn 4 ảnh (Detection/OBB/Seg) sẽ gợi ý dùng YOLOE.
+- Xong sẽ báo **chất lượng ước lượng** (Top-1 leave-one-out cho Classification, mAP@50 cho các bài khác — từ 12 ảnh trở lên có tập kiểm tra riêng, ít hơn thì kiểm tra trên chính ảnh train và được ghi chú "lạc quan").
+- **Ngưỡng conf được hiệu chỉnh tự động** (F1 tốt nhất, ưu tiên không bỏ sót) và lưu cùng model — head mới train ít epoch có thể cho điểm tin cậy thấp dù xếp hạng đúng.
+- Bấm **⚡ Dùng ở Tab Auto Label**: app chuyển sang Auto Label với nguồn *Few-shot*, đúng model, đúng thư mục ảnh, đúng ngưỡng.
+- Model Classification few-shot (`.fscls.npz`) cũng đánh giá được ở Tab Đánh giá.

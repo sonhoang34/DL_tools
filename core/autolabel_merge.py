@@ -34,6 +34,9 @@ MERGE_MODES_HELP = (
 )
 FRESH_MODE = "fresh"
 DUPLICATE_IOU = 0.7
+# "One object = one label": boxes of ANY class overlapping more than this are the same object.
+# (Model NMS only merges boxes of the SAME class, so one capsule could get pill_2 + pill_4.)
+SAME_OBJECT_IOU = 0.5
 
 
 @dataclass
@@ -43,6 +46,7 @@ class AutoLabelApplyStats:
     labels_added: int = 0
     labels_removed: int = 0
     duplicates_skipped: int = 0
+    overlaps_merged: int = 0
     changed_keys: Set[str] = field(default_factory=set)  # store.image_key of images that got new labels
     skipped_keys: Set[str] = field(default_factory=set)  # images left untouched because already labeled
 
@@ -54,6 +58,8 @@ class AutoLabelApplyStats:
             parts.append(f"bỏ qua {self.images_skipped_labeled} ảnh đã có nhãn")
         if self.duplicates_skipped:
             parts.append(f"bỏ {self.duplicates_skipped} nhãn trùng")
+        if self.overlaps_merged:
+            parts.append(f"gộp {self.overlaps_merged} khung chồng lên cùng vật")
         return ", ".join(parts)
 
 
@@ -88,6 +94,21 @@ def _iou(a: Annotation, b: Annotation) -> float:
     return inter / union if union > 0 else 0.0
 
 
+def suppress_overlaps(anns: List[Annotation], iou_thr: float = SAME_OBJECT_IOU) -> Tuple[List[Annotation], int]:
+    """
+    Class-agnostic NMS: when shapes of any class overlap above iou_thr, keep only the most confident
+    (manual labels without a confidence count as certain). Whole-image labels are left alone.
+    """
+    shapes = [a for a in anns if a.shape_type != "image" and a.points]
+    others = [a for a in anns if not (a.shape_type != "image" and a.points)]
+    order = sorted(shapes, key=lambda a: -(a.confidence if a.confidence is not None else 1.0))
+    kept: List[Annotation] = []
+    for a in order:
+        if all(_iou(a, k) < iou_thr for k in kept):
+            kept.append(a)
+    return others + kept, len(shapes) - len(kept)
+
+
 def apply_autolabel(
     store: ProjectStore,
     predictions: Dict[str, List[Annotation]],
@@ -95,8 +116,14 @@ def apply_autolabel(
     mode: str = "unlabeled_only",
     selected: Optional[Collection[str]] = None,
     record_undo: bool = True,
+    one_label_per_object: bool = True,
 ) -> AutoLabelApplyStats:
-    """Merge model predictions (class ids = model indices) into the store. Saves once."""
+    """
+    Merge model predictions (class ids = model indices) into the store. Saves once.
+    one_label_per_object: overlapping shapes of different classes are treated as the same object —
+    among new predictions only the most confident survives, and a prediction on top of an existing
+    label (any class) is not added.
+    """
     stats = AutoLabelApplyStats()
     predictions = filter_predictions(predictions, class_names, selected)
 
@@ -121,12 +148,15 @@ def apply_autolabel(
                 for a in anns
                 if a.class_id in idx_to_cid
             ]
+            if one_label_per_object:
+                new, merged_n = suppress_overlaps(new)
+                stats.overlaps_merged += merged_n
             old = store.get_annotations(img_key)
             image_level = any(a.shape_type == "image" for a in old + new)
 
             key = store.image_key(img_key)
             if mode in ("unlabeled_only", FRESH_MODE):
-                if old:
+                if old or store.is_background(img_key):
                     stats.images_skipped_labeled += 1
                     stats.skipped_keys.add(key)
                     continue
@@ -138,7 +168,11 @@ def apply_autolabel(
                     continue
                 kept_new = []
                 for a in new:
-                    if any(o.class_id == a.class_id and _iou(o, a) >= DUPLICATE_IOU for o in old):
+                    if one_label_per_object:
+                        dup = any(o.shape_type != "image" and _iou(o, a) >= SAME_OBJECT_IOU for o in old)
+                    else:
+                        dup = any(o.class_id == a.class_id and _iou(o, a) >= DUPLICATE_IOU for o in old)
+                    if dup:
                         stats.duplicates_skipped += 1
                     else:
                         kept_new.append(a)
@@ -147,6 +181,10 @@ def apply_autolabel(
                 if image_level and not new:
                     continue  # nothing predicted for the selected classes: keep the manual class
                 kept_old = [a for a in old if a.class_id not in replace_cids]
+                if one_label_per_object:  # a kept manual label of another class wins over a new box on it
+                    before = len(new)
+                    new = [a for a in new if all(_iou(a, o) < SAME_OBJECT_IOU for o in kept_old if o.shape_type != "image")]
+                    stats.duplicates_skipped += before - len(new)
                 merged, removed = kept_old + new, len(old) - len(kept_old)
 
             if not new and not removed:

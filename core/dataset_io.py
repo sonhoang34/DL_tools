@@ -608,7 +608,8 @@ def export_dataset(
     items: List[Tuple[Path, List[Annotation]]] = []
     for p in store.image_paths:
         anns = store.get_annotations(p)
-        if anns or (opts.include_unlabeled and task != TaskType.CLASSIFICATION):
+        is_bg = task != TaskType.CLASSIFICATION and store.is_background(p)
+        if anns or is_bg or (opts.include_unlabeled and task != TaskType.CLASSIFICATION):
             items.append((p, anns))
 
     if not items:
